@@ -21,6 +21,8 @@ Install:
 Subcommands:
   llms <library> [--grep <pat>]    raw llms.txt fetch (no LLM pre-summary)
   page <url>                       browser-UA HTTP GET + HTML strip
+  wiki arch|nixos <page>           raw Arch Wiki / NixOS Wiki page (or --search)
+  hypr [page] [--version X|git]    Hyprland wiki, snapshot matching installed Hyprland
   diff <library> [from] [to]       GH release notes between two semver tags
                                    (omitted versions: installed → latest)
   version <library>                installed version (mise, node_modules, lockfiles)
@@ -474,23 +476,8 @@ def cmd_llms(args: argparse.Namespace) -> int:
         print(content)
         return 0
 
-    # Extract ±2 / +20 line windows around each grep match. Coalesce adjacent
-    # windows so we don't repeat lines, and insert "…" markers between gaps.
-    pattern = re.compile(args.grep, re.IGNORECASE)
-    lines = content.splitlines()
-    blocks: list[str] = []
-    last_hi = -1
-    any_match = False
-    for i, line in enumerate(lines):
-        if pattern.search(line):
-            any_match = True
-            lo = max(last_hi + 1, i - 2)
-            hi = min(len(lines), i + 21)
-            if lo > last_hi + 1 and blocks:
-                blocks.append("…")
-            blocks.extend(lines[lo:hi])
-            last_hi = hi - 1
-    if not any_match:
+    blocks = grep_windows(content, args.grep)
+    if blocks is None:
         hint = ""
         if not args.subpage and _MD_LINK_RE.search(content):
             hint = (
@@ -503,6 +490,210 @@ def cmd_llms(args: argparse.Namespace) -> int:
     print(f"# matches for /{args.grep}/i in {url}\n")
     print("\n".join(blocks))
     return 0
+
+
+def grep_windows(content: str, regex: str) -> list[str] | None:
+    """±2 / +20 line windows around each case-insensitive match, adjacent
+    windows coalesced and gaps marked "…". None when nothing matches."""
+    pattern = re.compile(regex, re.IGNORECASE)
+    lines = content.splitlines()
+    blocks: list[str] = []
+    last_hi = -1
+    for i, line in enumerate(lines):
+        if pattern.search(line):
+            lo = max(last_hi + 1, i - 2)
+            hi = min(len(lines), i + 21)
+            if lo > last_hi + 1 and blocks:
+                blocks.append("…")
+            blocks.extend(lines[lo:hi])
+            last_hi = hi - 1
+    return blocks or None
+
+
+def _print_grepped(content: str, regex: str | None, where: str) -> int:
+    if not regex:
+        print(content)
+        return 0
+    blocks = grep_windows(content, regex)
+    if blocks is None:
+        print(f"fresh-docs: no match for /{regex}/i in {where}", file=sys.stderr)
+        return 1
+    print(f"# matches for /{regex}/i in {where}\n")
+    print("\n".join(blocks))
+    return 0
+
+
+# ── wiki subcommand ───────────────────────────────────────────────
+# Arch Wiki and NixOS Wiki are MediaWiki: `?action=raw` returns the page's
+# wikitext (dense, current, no nav chrome), and the API's opensearch turns
+# a loose name ("hyprland window rules") into a real title.
+# name → (article URL prefix, script path prefix). NixOS keeps its scripts
+# under /w/, Arch at the root.
+WIKIS: dict[str, tuple[str, str]] = {
+    "arch": ("https://wiki.archlinux.org/title/", "https://wiki.archlinux.org"),
+    "nixos": ("https://wiki.nixos.org/wiki/", "https://wiki.nixos.org/w"),
+}
+_REDIRECT_RE = re.compile(r"^#REDIRECT\s*\[\[([^\]|#]+)", re.IGNORECASE)
+
+
+def _wiki_raw(base: str, title: str) -> str | None:
+    try:
+        text = http_get(f"{base}/index.php?title={quote(title.replace(' ', '_'))}&action=raw")
+    except OSError:
+        return None
+    return None if not text.strip() or _looks_like_html(text) else text
+
+
+def _wiki_search(base: str, query: str) -> list[str]:
+    """Title prefix search first; full-text search when that's empty (a
+    loose phrase like "hyprland window rules" matches no title prefix)."""
+    try:
+        data = json.loads(http_get(
+            f"{base}/api.php?action=opensearch&format=json&limit=8&search={quote(query)}"
+        ))
+        titles = data[1] if isinstance(data, list) and len(data) > 1 else []
+        if titles:
+            return titles
+        data = json.loads(http_get(
+            f"{base}/api.php?action=query&list=search&format=json&srlimit=8&srsearch={quote(query)}"
+        ))
+        return [h["title"] for h in (data.get("query") or {}).get("search") or []]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def cmd_wiki(args: argparse.Namespace) -> int:
+    article, base = WIKIS[args.wiki]
+    query = " ".join(args.page)
+    query = query[:1].upper() + query[1:]  # MediaWiki titles are first-letter-capitalized
+    if args.search:
+        for title in _wiki_search(base, query):
+            print(f"{title}\t{article}{quote(title.replace(' ', '_'))}")
+        return 0
+    title, text = query, _wiki_raw(base, query)
+    if text is None:
+        hits = _wiki_search(base, query)
+        if hits:
+            title, text = hits[0], _wiki_raw(base, hits[0])
+    for _ in range(3):  # follow `#REDIRECT [[Target]]` pages
+        m = _REDIRECT_RE.match(text or "")
+        if not m:
+            break
+        title, text = m.group(1).strip(), _wiki_raw(base, m.group(1).strip())
+    if text is None:
+        print(
+            f"fresh-docs: no {args.wiki} wiki page for '{query}'. "
+            f"Try `fresh-docs wiki {args.wiki} --search {query}`.",
+            file=sys.stderr,
+        )
+        return 1
+    url = f"{article}{quote(title.replace(' ', '_'))}"
+    if title != query:
+        print(f"# {args.wiki} wiki: '{query}' → {title}", file=sys.stderr)
+    return _print_grepped(text, args.grep, url)
+
+
+# ── hypr subcommand ───────────────────────────────────────────────
+# wiki.hypr.land publishes a frozen snapshot per minor release at
+# /<X.Y.0>/ (the list lives in hyprland-wiki's config.toml) next to
+# "latest git" at /. Hyprland's config syntax changes between minors
+# (0.57 added Lua config), so the snapshot matching the INSTALLED version
+# is the right one. Each snapshot has a sitemap.xml; page bodies sit in
+# <main id="content">.
+HYPR_WIKI = "https://wiki.hypr.land"
+_HYPR_CONFIG = "https://raw.githubusercontent.com/hyprwm/hyprland-wiki/main/config.toml"
+_MAIN_RE = re.compile(r'<main id="content"[^>]*>([\s\S]*?)</main>', re.IGNORECASE)
+
+
+def hypr_snapshots() -> list[str]:
+    """Snapshot versions, newest first (["0.57.0", "0.56.0", …])."""
+    try:
+        cfg = http_get(_HYPR_CONFIG)
+    except OSError:
+        return []
+    m = re.search(r"(?s)\[params\.version\].*?list\s*=\s*\[(.*?)\]", cfg)
+    return re.findall(r'"(\d+\.\d+\.\d+)"', m.group(1)) if m else []
+
+
+def pick_hypr_snapshot(installed: str | None, snapshots: list[str]) -> tuple[str | None, str]:
+    """(snapshot version or None for latest git, why). Installed X.Y.z →
+    the X.Y.0 snapshot; newer than every snapshot → latest git (the
+    release is too new to have one yet); unknown → newest snapshot."""
+    if not snapshots:
+        return None, "snapshot list unavailable — using latest git"
+    if not installed:
+        return snapshots[0], f"Hyprland not installed here — using newest snapshot {snapshots[0]}"
+    ver = parse_semver(installed)
+    if not ver:
+        return snapshots[0], f"couldn't parse installed '{installed}' — using {snapshots[0]}"
+    want = f"{ver[0]}.{ver[1]}.0"
+    if want in snapshots:
+        return want, f"installed Hyprland {installed} → snapshot {want}"
+    if ver > parse_semver(snapshots[0]):
+        return None, f"installed Hyprland {installed} is newer than every snapshot — using latest git"
+    return snapshots[-1], f"installed {installed} predates the snapshots — using oldest, {snapshots[-1]}"
+
+
+def html_to_text(html_doc: str) -> str:
+    import html as _html
+
+    text = _SCRIPT_RE.sub("", html_doc)
+    text = _STYLE_RE.sub("", text)
+    text = re.sub(r"(?i)<br\s*/?>|</(?:p|div|li|h\d|pre|tr)>", "\n", text)
+    text = _TAG_RE.sub("", text)
+    text = _html.unescape(text)
+    return _WS_RE.sub("\n\n", text).strip()
+
+
+def cmd_hypr(args: argparse.Namespace) -> int:
+    if args.version == "git":
+        snapshot, why = None, "latest git (requested)"
+    elif args.version:
+        snapshot, why = normalize_runtime_version("", args.version), "requested"
+    else:
+        found = installed_version("hyprland")
+        snapshot, why = pick_hypr_snapshot(found[0] if found else None, hypr_snapshots())
+    base = f"{HYPR_WIKI}/{snapshot}" if snapshot else HYPR_WIKI
+    try:
+        sitemap = http_get(f"{base}/sitemap.xml")
+    except OSError as e:
+        print(f"fresh-docs: couldn't fetch {base}/sitemap.xml: {e}", file=sys.stderr)
+        return 2
+    # Older snapshots list pages under the previous domain with capitalized
+    # paths (wiki.hyprland.org/0.50.0/Configuring/Binds/); the live site
+    # serves every snapshot lowercased under wiki.hypr.land. Normalize to
+    # the path after the host and version.
+    paths = sorted({
+        p for p in (
+            re.sub(r"^https?://[^/]+/(?:\d+\.\d+\.\d+/)?", "", loc).lower()
+            for loc in re.findall(r"<loc>([^<]+)</loc>", sitemap)
+        ) if p
+    })
+    print(f"# hyprland wiki: {why}", file=sys.stderr)
+    if args.list or not args.page:
+        print("\n".join(paths))
+        return 0
+    page_re = re.compile(args.page, re.IGNORECASE)
+    hits = [p for p in paths if page_re.search(p)]
+    if not hits:
+        print(
+            f"fresh-docs: no hyprland wiki page matching /{args.page}/ at {base} — "
+            "`fresh-docs hypr --list` shows them all",
+            file=sys.stderr,
+        )
+        return 1
+    page = min(hits, key=len)  # "binds" → configuring/core/binds/, not …/binds/flags/
+    if len(hits) > 1:
+        others = ", ".join(h for h in sorted(hits, key=len)[1:6] if h != page)
+        print(f"# using {page} (also matched: {others})", file=sys.stderr)
+    url = f"{base}/{page}"
+    try:
+        html_doc = http_get(url)
+    except OSError as e:
+        print(f"fresh-docs: couldn't fetch {url}: {e}", file=sys.stderr)
+        return 2
+    m = _MAIN_RE.search(html_doc)
+    return _print_grepped(html_to_text(m.group(1) if m else html_doc), args.grep, url)
 
 
 # ── page subcommand ────────────────────────────────────────────────
@@ -599,7 +790,52 @@ RUNTIMES: dict[str, tuple[str, str]] = {
     "uv": ("astral-sh/uv", ""),
     "ruff": ("astral-sh/ruff", ""),
     "gh": ("cli/cli", "v"),
+    # Wayland desktop / rice tools, by Arch package name. Their own repos win
+    # over same-named registry packages (PyPI `Mako` is a template engine —
+    # use `--ecosystem pypi` for that one).
+    "hyprland": ("hyprwm/Hyprland", "v"),
+    "hyprlock": ("hyprwm/hyprlock", "v"),
+    "hypridle": ("hyprwm/hypridle", "v"),
+    "hyprpaper": ("hyprwm/hyprpaper", "v"),
+    "hyprsunset": ("hyprwm/hyprsunset", "v"),
+    "hyprpicker": ("hyprwm/hyprpicker", "v"),
+    "xdg-desktop-portal-hyprland": ("hyprwm/xdg-desktop-portal-hyprland", "v"),
+    "waybar": ("Alexays/Waybar", ""),
+    "kitty": ("kovidgoyal/kitty", "v"),
+    "ghostty": ("ghostty-org/ghostty", "v"),  # tags only, no GitHub releases → commits fallback
+    "swaync": ("ErikReider/SwayNotificationCenter", "v"),
+    "mako": ("emersion/mako", "v"),
+    "rofi": ("davatorium/rofi", ""),
+    "swww": ("LGFae/swww", "v"),
+    "wlogout": ("ArtsyMacaw/wlogout", ""),
 }
+
+# Other names the same tool goes by: nixpkgs attributes, AUR -git builds,
+# forks merged back upstream. Resolved before any RUNTIMES lookup.
+TOOL_ALIASES: dict[str, str] = {
+    "swaynotificationcenter": "swaync",
+    "rofi-wayland": "rofi",
+    "hyprland-git": "hyprland",
+    "nodejs": "node",
+    "python3": "python",
+    "erlang-nox": "erlang",
+}
+
+# How to ask an installed tool for its version when no package manager
+# knows it (NixOS, Home Manager, source builds). Default: `<name> --version`.
+TOOL_VERSION_CMDS: dict[str, list[str] | None] = {
+    "hyprland": ["hyprctl", "version"],
+    "xdg-desktop-portal-hyprland": None,  # lives in libexec, no CLI
+    "erlang": None,  # `erl` has no --version; mise or pacman only
+    "node": ["node", "--version"],
+    "python": ["python3", "--version"],
+    "go": ["go", "version"],
+    "rust": ["rustc", "--version"],
+}
+
+
+def canonical_tool(name: str) -> str:
+    return TOOL_ALIASES.get(name, name)
 
 
 def normalize_runtime_version(library: str, version: str) -> str:
@@ -698,6 +934,8 @@ def resolve_github_repo(
     resolve from RUNTIMES before any registry — see its comment."""
     if ecosystem == "github":
         return (library, None, "github") if parse_github_url(library) == library else None
+    if ecosystem in ("runtime", "auto"):
+        library = canonical_tool(library)
     if ecosystem == "runtime" or (ecosystem == "auto" and library in RUNTIMES):
         rt = RUNTIMES.get(library)
         return (rt[0], None, "runtime") if rt else None
@@ -954,6 +1192,9 @@ def _do_diff(
         "error": None,
     }
 
+    if ecosystem in ("auto", "runtime"):
+        library = canonical_tool(library)
+        result["library"] = library
     if library in RUNTIMES and ecosystem in ("auto", "runtime"):
         from_version = normalize_runtime_version(library, from_version)
         to_version = normalize_runtime_version(library, to_version)
@@ -1170,6 +1411,38 @@ def _from_mise(library: str) -> str | None:
     return v if parse_semver(v) else None
 
 
+def pacman_version(raw: str) -> str | None:
+    """`1:0.57.2-1` → `0.57.2`; AUR -git builds `0.57.2.r12.gabc1234-1` →
+    `0.57.2`. Strips epoch and pkgrel; None if what's left isn't semver."""
+    v = re.sub(r"^\d+:", "", raw.strip())
+    v = re.sub(r"-\d+(?:\.\d+)?$", "", v)  # pkgrel (`-1`, `-1.1`)
+    v = re.sub(r"\.r\d+\.g[0-9a-f]+$", "", v)  # VCS suffix
+    m = re.match(r"^(\d+\.\d+(?:\.\d+)?)", v)
+    v = normalize_runtime_version("", m.group(1)) if m else ""
+    return v if parse_semver(v) else None
+
+
+def _from_pacman(library: str) -> str | None:
+    if library not in RUNTIMES:
+        return None
+    out, _ = run(["pacman", "-Q", library], timeout=10)  # `hyprland 0.57.2-1`
+    parts = out.split()
+    return pacman_version(parts[1]) if len(parts) == 2 else None
+
+
+def _from_binary(library: str) -> str | None:
+    """First x.y[.z] in `<tool> --version` (or the TOOL_VERSION_CMDS entry)."""
+    if library not in RUNTIMES:
+        return None
+    argv = TOOL_VERSION_CMDS.get(library, [library, "--version"])
+    if not argv:
+        return None
+    out, _ = run(argv, timeout=10)
+    m = re.search(r"(?<![\w.])v?(\d+\.\d+(?:\.\d+)?)(?![\w])", out)
+    v = normalize_runtime_version("", m.group(1)) if m else ""
+    return v if parse_semver(v) else None
+
+
 def _from_node_modules(library: str) -> str | None:
     raw = _read_text(f"node_modules/{library}/package.json")
     try:
@@ -1214,9 +1487,13 @@ def installed_version(library: str) -> tuple[str, str, str] | None:
     """(version, where it was found, ecosystem) for `library` in the
     project in the current directory, or None. Exact sources (mise,
     node_modules, lockfiles) beat package.json's declared range."""
+    library = canonical_tool(library)
     esc = re.escape(library)
     probes = [
         ("mise current", "runtime", lambda: _from_mise(library)),
+        ("pacman -Q", "runtime", lambda: _from_pacman(library)),
+        (f"{' '.join(TOOL_VERSION_CMDS.get(library) or [library, '--version'])}",
+         "runtime", lambda: _from_binary(library)),
         (f"node_modules/{library}", "npm", lambda: _from_node_modules(library)),
         ("package-lock.json", "npm", lambda: _from_package_lock(library)),
         # bun.lock: "zod": ["zod@3.23.8", "", {…}, "sha512-…"]
@@ -1953,6 +2230,28 @@ def main() -> int:
         ),
     )
     s_llms.set_defaults(func=cmd_llms)
+
+    s_wiki = sub.add_parser(
+        "wiki", parents=[common],
+        help="raw wikitext from the Arch Wiki or NixOS Wiki (title or loose search)",
+    )
+    s_wiki.add_argument("wiki", choices=sorted(WIKIS))
+    s_wiki.add_argument("page", nargs="+", help="page title, or words to search for")
+    s_wiki.add_argument("--grep", help="extract sections matching this regex (case-insensitive)")
+    s_wiki.add_argument("--search", action="store_true", help="list matching page titles instead")
+    s_wiki.set_defaults(func=cmd_wiki)
+
+    s_hypr = sub.add_parser(
+        "hypr", parents=[common],
+        help="Hyprland wiki page from the snapshot matching the installed Hyprland",
+    )
+    s_hypr.add_argument("page", nargs="?", help="regex over page paths, e.g. 'binds', 'window-rules'")
+    s_hypr.add_argument("--grep", help="extract sections matching this regex (case-insensitive)")
+    s_hypr.add_argument(
+        "--version", help="snapshot to read (e.g. 0.55.0), or 'git' for the latest wiki",
+    )
+    s_hypr.add_argument("--list", action="store_true", help="list every page path in the snapshot")
+    s_hypr.set_defaults(func=cmd_hypr)
 
     s_page = sub.add_parser(
         "page", parents=[common], help="fetch any docs page with a browser UA + strip HTML")
