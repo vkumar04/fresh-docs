@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import tempfile
+import typing
 import unittest
 
 os.environ["FRESH_DOCS_CACHE_TTL"] = "0"  # tests never read or write the real cache
@@ -424,6 +425,7 @@ class FlagBreakingExitCodeTests(unittest.TestCase):
         args = argparse.Namespace(
             since=None, include_patch=False, packages=None,
             fetch_diffs=False, flag_breaking_only=True, json=False,
+            manifest=None, all_deps=False,
         )
         cwd, real_do_diff = os.getcwd(), fd._do_diff
         try:
@@ -625,7 +627,7 @@ class BreakingHintTests(unittest.TestCase):
 
 
 class InstalledVersionTests(unittest.TestCase):
-    FILES = {
+    FILES: typing.ClassVar[dict[str, str]] = {
         "bun.lock": '{\n  "packages": {\n    "zod": ["zod@3.23.8", "", {}, "sha512-x"],\n'
                     '    "@types/node": ["@types/node@24.1.0", "", {}, "sha512-y"],\n  }\n}\n',
         "pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
@@ -673,6 +675,98 @@ class InstalledVersionTests(unittest.TestCase):
     def test_mise_wins_for_runtimes(self):
         fd._from_mise = lambda lib: "26.13.0" if lib == "node" else None
         self.assertEqual(fd.installed_version("node"), ("26.13.0", "mise current", "runtime"))
+
+
+class ManifestParserTests(unittest.TestCase):
+    def test_mise_toml_forms(self):
+        text = (
+            '[env]\nX = "1"\n\n[tools]\nnode = "26.13.0"\npython = ["3.14.0", "3.10.4"]\n'
+            'elixir = { version = "1.20.5-otp-29" }\n"npm:prettier" = "3.6.0"\n\n[tasks.x]\nrun = "y"\n'
+        )
+        want = {"node": "26.13.0", "python": "3.14.0", "elixir": "1.20.5-otp-29", "npm:prettier": "3.6.0"}
+        self.assertEqual(fd._parse_mise_toml(text), want)
+
+    def test_tool_versions(self):
+        self.assertEqual(
+            fd._parse_tool_versions("elixir 1.20.2-otp-28  # pinned\nerlang 28.5 27.3\n\n"),
+            {"elixir": "1.20.2-otp-28", "erlang": "28.5"},
+        )
+
+    def test_mix_and_uv_locks(self):
+        self.assertEqual(
+            fd._parse_mix_lock('%{\n  "ecto": {:hex, :ecto, "3.13.2", "a"},\n  "x": {:git, "u", "b"},\n}'),
+            {"ecto": "3.13.2"},
+        )
+        self.assertEqual(
+            fd._parse_python_lock('[[package]]\nname = "httpx"\nversion = "0.28.1"\n'),
+            {"httpx": "0.28.1"},
+        )
+
+    def test_mise_targets(self):
+        t = fd._mise_target
+        self.assertEqual(t("node"), ("node", "runtime"))
+        self.assertEqual(t("core:python"), ("python", "runtime"))
+        self.assertEqual(t("npm:prettier"), ("prettier", "npm"))
+        self.assertEqual(t("pipx:black"), ("black", "pypi"))
+        self.assertEqual(t("aqua:astral-sh/ruff"), ("astral-sh/ruff", "github"))
+        self.assertIsNone(t("cargo:ripgrep"))
+        self.assertIsNone(t("jq"))
+
+
+class MultiManifestAuditTests(unittest.TestCase):
+    """audit over mise.toml + mix.lock in a temp git repo, _do_diff mocked."""
+
+    def test_mise_and_mix_lock_bumps(self):
+        calls = []
+
+        def fake_do_diff(lib, from_v, to_v, ecosystem="auto"):
+            calls.append((lib, from_v, to_v, ecosystem))
+            return 0, {"library": lib, "from": from_v, "to": to_v, "repo": "x/y",
+                       "releases": [], "changelog_fallback": None, "error": None}
+
+        args = argparse.Namespace(
+            since=None, include_patch=True, packages=None, fetch_diffs=True,
+            flag_breaking_only=False, json=True, manifest=None, all_deps=False,
+        )
+        cwd, real = os.getcwd(), fd._do_diff
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t", "PATH": os.environ["PATH"]}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.chdir(tmp)
+                env["HOME"] = tmp
+                files = {
+                    "mise.toml": '[tools]\nelixir = "1.20.2-otp-28"\njq = "1.7.1"\nnode = "lts"\n',
+                    "mix.exs": "defp deps, do: [{:ecto, \"~> 3.13\"}]",
+                    "mix.lock": '%{\n  "ecto": {:hex, :ecto, "3.13.0", "a"},\n  "decimal": {:hex, :decimal, "2.1.0", "b"},\n}',
+                }
+                for name, body in files.items():
+                    with open(name, "w") as f:
+                        f.write(body)
+                subprocess.run(["git", "init", "-q"], check=True, env=env)
+                subprocess.run(["git", "add", "."], check=True, env=env)
+                subprocess.run(["git", "commit", "-qm", "v1"], check=True, env=env)
+                with open("mise.toml", "w") as f:
+                    f.write('[tools]\nelixir = "1.20.5-otp-29"\njq = "1.8.0"\nnode = "26"\n')
+                with open("mix.lock", "w") as f:
+                    f.write('%{\n  "ecto": {:hex, :ecto, "3.13.2", "a"},\n  "decimal": {:hex, :decimal, "2.3.0", "b"},\n}')
+                fd._do_diff = fake_do_diff
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = fd.cmd_audit(args)
+        finally:
+            fd._do_diff = real
+            os.chdir(cwd)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(set(report["manifests"]), {"mise.toml", "mix.lock"})
+        self.assertIn(("elixir", "1.20.2", "1.20.5", "runtime"), calls)
+        self.assertIn(("ecto", "3.13.0", "3.13.2", "hex"), calls)
+        # decimal is transitive (not in mix.exs) → skipped; node "lts"→"26" isn't diffable
+        self.assertNotIn("decimal", [c[0] for c in calls])
+        self.assertNotIn("node", [c[0] for c in calls])
+        # jq has no known release-notes source → unchecked, not silently clear
+        self.assertEqual([u["library"] for u in report["unchecked"]], ["jq [mise.toml]"])
 
 
 if __name__ == "__main__":

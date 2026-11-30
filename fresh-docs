@@ -24,7 +24,8 @@ Subcommands:
   diff <library> [from] [to]       GH release notes between two semver tags
                                    (omitted versions: installed → latest)
   version <library>                installed version (mise, node_modules, lockfiles)
-  audit [--since <ref>]            package.json bump report since a commit
+  audit [--since <ref>]            dependency bump report since a commit
+                                   (package.json, mix.lock, uv.lock, mise)
   check-map                        HEAD-check every URL in LLMS_URL_MAP
   cache path|clear                 where the response cache lives / empty it
 
@@ -1381,57 +1382,193 @@ def _bump_type(old: str, new: str) -> str:
     return "unknown"
 
 
+# ── manifests (audit) ─────────────────────────────────────────────
+# Each parser maps file text → {dependency: version}. Versions stay as
+# written; non-semver ones ("latest", "lts", "26") are reported but not
+# diffed.
+
+
+def _parse_package_json_deps(text: str) -> dict[str, str]:
+    try:
+        pkg = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+    return {n: _strip_semver_prefix(v) for n, v in deps.items() if isinstance(v, str)}
+
+
+def _parse_mix_lock(text: str) -> dict[str, str]:
+    return dict(re.findall(r'^\s*"(\w+)": \{:hex, :\w+, "([^"]+)"', text, re.MULTILINE))
+
+
+def _parse_python_lock(text: str) -> dict[str, str]:
+    return dict(re.findall(r'^name = "([^"]+)"\nversion = "([^"]+)"', text, re.MULTILINE))
+
+
+def _parse_tool_versions(text: str) -> dict[str, str]:
+    tools = {}
+    for line in text.splitlines():
+        parts = line.split("#", 1)[0].split()
+        if len(parts) >= 2:
+            tools[parts[0]] = parts[1]  # first listed version is the active one
+    return tools
+
+
+def _parse_mise_toml(text: str) -> dict[str, str]:
+    """The [tools] table. tomllib on 3.11+; a regex fallback on 3.10
+    covers `tool = "v"`, `tool = ["v1", "v2"]`, `tool = { version = "v" }`."""
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib:
+        try:
+            tools = tomllib.loads(text).get("tools") or {}
+        except tomllib.TOMLDecodeError:
+            return {}
+    else:
+        m = re.search(r"(?ms)^\[tools\]\s*\n(.*?)(?=^\[|\Z)", text)
+        tools = {}
+        for k, v in re.findall(r'(?m)^\s*"?([^"=\s]+)"?\s*=\s*(.+?)\s*$', m.group(1) if m else ""):
+            first = re.search(r'"([^"]+)"', v)
+            if first:
+                tools[k] = first.group(1)
+    out = {}
+    for name, v in tools.items():
+        if isinstance(v, list):
+            v = v[0] if v else None
+        if isinstance(v, dict):
+            v = v.get("version")
+        if isinstance(v, str):
+            out[name] = v
+    return out
+
+
+def _mix_direct_deps() -> set[str] | None:
+    text = _read_text("mix.exs")
+    return set(re.findall(r"\{:(\w+),", text)) if text else None
+
+
+def _python_direct_deps() -> set[str] | None:
+    text = _read_text("pyproject.toml")
+    if not text:
+        return None
+    names = re.findall(r'"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(?:[<>=!~;@ ][^"]*)?"', text)
+    return {_pep503(n) for n in names}
+
+
+# path → (ecosystem, parser, direct-dependency names or None for "all")
+MANIFESTS: dict[str, tuple[str, Any, Any]] = {
+    "package.json": ("npm", _parse_package_json_deps, None),
+    "mix.lock": ("hex", _parse_mix_lock, _mix_direct_deps),
+    "uv.lock": ("pypi", _parse_python_lock, _python_direct_deps),
+    "mise.toml": ("mise", _parse_mise_toml, None),
+    ".tool-versions": ("mise", _parse_tool_versions, None),
+}
+
+
+def _mise_target(tool: str) -> tuple[str, str] | None:
+    """mise tool name → (library, ecosystem) for _do_diff, or None when the
+    backend has no release-notes source we know (cargo:, go:, plain aqua
+    shortnames that aren't in RUNTIMES)."""
+    tool = tool.removeprefix("core:")
+    if tool in RUNTIMES:
+        return tool, "runtime"
+    backend, _, rest = tool.partition(":")
+    if backend == "npm":
+        return rest, "npm"
+    if backend in ("pipx", "pypi"):
+        return rest, "pypi"
+    if backend in ("github", "ubi", "aqua") and parse_github_url(rest) == rest:
+        return rest, "github"
+    return None
+
+
+def _manifest_text(path: str, ref: str | None) -> str | None:
+    """The file on disk (ref None) or at a git ref."""
+    if ref is None:
+        return _read_text(path)
+    raw, _ = run(["git", "show", f"{ref}:{path}"], timeout=10)
+    return raw or None
+
+
+def _default_prev_ref(path: str) -> str | None:
+    """Dirty file → diff against its last commit (the just-ran-`ncu -u`
+    case). Clean → against the commit BEFORE its last change ("what did
+    the last bump change?")."""
+    dirty, _ = run(["git", "status", "--porcelain", "--", path], timeout=10)
+    log, _ = run(["git", "log", "--format=%H", "-n", "2", "--", path], timeout=10)
+    commits = [c for c in log.splitlines() if c]
+    needed = 1 if dirty else 2
+    return (commits[0] if dirty else commits[1]) if len(commits) >= needed else None
+
+
+def _audit_target(manifest: str, name: str) -> tuple[str, str] | None:
+    eco = MANIFESTS[manifest][0]
+    return _mise_target(name) if eco == "mise" else (name, eco)
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     """
-    Diff the project's package.json against a prior commit and report what
-    changed. Default: against the second-most-recent commit that touched
-    package.json (i.e. "what did the last bump change?").
+    Diff the project's dependency manifests (package.json, mix.lock,
+    uv.lock, mise.toml, .tool-versions) against a prior commit and report
+    what changed. Default ref per file: its last commit if dirty, else the
+    commit before its last change.
     """
-    if args.since:
-        prev_ref = args.since
-    else:
-        dirty, _ = run(
-            ["git", "status", "--porcelain", "--", "package.json"], timeout=10
-        )
-        log, _ = run(
-            ["git", "log", "--format=%H", "-n", "5", "--", "package.json"],
-            timeout=10,
-        )
-        commits = [c for c in log.splitlines() if c]
-        # Dirty working tree = the just-ran-`ncu -u`-and-haven't-committed
-        # case: diff disk against the LAST commit. Clean tree = the bump is
-        # already committed: diff against the commit BEFORE it ("what did
-        # the last bump change?").
-        needed = 1 if dirty else 2
-        if len(commits) < needed:
+    if args.manifest:
+        manifests = [m.strip() for m in args.manifest.split(",") if m.strip()]
+        unknown = [m for m in manifests if m not in MANIFESTS]
+        if unknown:
             print(
-                "fresh-docs: no prior package.json revision to diff against. "
-                "Pass --since <ref> explicitly.",
+                f"fresh-docs: unsupported manifest(s) {', '.join(unknown)} "
+                f"(supported: {', '.join(MANIFESTS)})",
                 file=sys.stderr,
             )
             return 1
-        prev_ref = commits[0] if dirty else commits[1]
-
-    current = _read_package_json("package.json")
-    if not current:
-        print("fresh-docs: couldn't read ./package.json", file=sys.stderr)
-        return 1
-    previous = _read_package_json(prev_ref)
-    if not previous:
+    else:
+        manifests = [m for m in MANIFESTS if os.path.isfile(m)]
+    if not manifests:
         print(
-            f"fresh-docs: couldn't read package.json at {prev_ref}",
+            f"fresh-docs: no dependency manifest here (looked for {', '.join(MANIFESTS)})",
             file=sys.stderr,
         )
         return 1
 
-    def _all_deps(pkg: dict) -> dict[str, str]:
-        return {
-            **(pkg.get("dependencies") or {}),
-            **(pkg.get("devDependencies") or {}),
-        }
+    refs: dict[str, str] = {}
+    current: dict[str, dict[str, str]] = {}
+    previous: dict[str, dict[str, str]] = {}
+    for m in manifests:
+        ref = args.since or _default_prev_ref(m)
+        if not ref:
+            msg = f"no prior {m} revision to diff against"
+            if len(manifests) == 1:
+                print(f"fresh-docs: {msg}. Pass --since <ref> explicitly.", file=sys.stderr)
+                return 1
+            print(f"fresh-docs: skipping {m} — {msg}", file=sys.stderr)
+            continue
+        cur_text = _manifest_text(m, None)
+        if cur_text is None:
+            print(f"fresh-docs: couldn't read ./{m}", file=sys.stderr)
+            return 1
+        prev_text = _manifest_text(m, ref)
+        if prev_text is None and args.since:
+            prev_text = ""  # file didn't exist at --since: everything is "added"
+        if prev_text is None:
+            print(f"fresh-docs: couldn't read {m} at {ref}", file=sys.stderr)
+            return 1
+        parse, direct = MANIFESTS[m][1], MANIFESTS[m][2]
+        cur, prev = parse(cur_text), parse(prev_text)
+        keep = None if args.all_deps or direct is None else direct()
+        if keep is not None:
+            norm = _pep503 if MANIFESTS[m][0] == "pypi" else (lambda n: n)
+            cur = {n: v for n, v in cur.items() if norm(n) in keep}
+            prev = {n: v for n, v in prev.items() if norm(n) in keep}
+        refs[m], current[m], previous[m] = ref, cur, prev
 
-    cur_deps = _all_deps(current)
-    prev_deps = _all_deps(previous)
+    if not refs:
+        print("fresh-docs: nothing to audit. Pass --since <ref> explicitly.", file=sys.stderr)
+        return 1
+    multi = len(refs) > 1
 
     package_filter = (
         {p.strip() for p in args.packages.split(",") if p.strip()}
@@ -1439,16 +1576,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
         else None
     )
 
-    added = {
-        n: _strip_semver_prefix(v)
-        for n, v in sorted(cur_deps.items())
-        if n not in prev_deps and (not package_filter or n in package_filter)
-    }
-    removed = {
-        n: _strip_semver_prefix(v)
-        for n, v in sorted(prev_deps.items())
-        if n not in cur_deps and (not package_filter or n in package_filter)
-    }
+    def _label(m: str, name: str) -> str:
+        return f"{name} [{m}]" if multi else name
+
+    added: dict[str, str] = {}
+    removed: dict[str, str] = {}
+    for m in refs:
+        for n, v in sorted(current[m].items()):
+            if n not in previous[m] and (not package_filter or n in package_filter):
+                added[_label(m, n)] = v
+        for n, v in sorted(previous[m].items()):
+            if n not in current[m] and (not package_filter or n in package_filter):
+                removed[_label(m, n)] = v
 
     # --flag-breaking-only implicitly turns on include-patch + fetch-diffs:
     # we have to fetch every dep's release notes (including patches) to
@@ -1458,52 +1597,59 @@ def cmd_audit(args: argparse.Namespace) -> int:
         args.fetch_diffs = True
 
     changes: list[dict] = []
-    for name, new_ver in cur_deps.items():
-        old_ver = prev_deps.get(name)
-        if not old_ver or old_ver == new_ver:
-            continue
-        old_clean = _strip_semver_prefix(old_ver)
-        new_clean = _strip_semver_prefix(new_ver)
-        if old_clean == new_clean:
-            continue
-        if package_filter and name not in package_filter:
-            continue
-        bump = _bump_type(old_clean, new_clean)
-        if bump == "patch" and not args.include_patch:
-            continue
-        changes.append({
-            "library": name,
-            "from": old_clean,
-            "to": new_clean,
-            "bump_type": bump,
-            "diff": None,
-        })
+    for m in refs:
+        for name, new_ver in current[m].items():
+            old_ver = previous[m].get(name)
+            if not old_ver or old_ver == new_ver:
+                continue
+            if package_filter and name not in package_filter:
+                continue
+            target = _audit_target(m, name)
+            old_clean, new_clean = old_ver, new_ver
+            if target and target[1] == "runtime":
+                old_clean = normalize_runtime_version(target[0], old_ver)
+                new_clean = normalize_runtime_version(target[0], new_ver)
+            if old_clean == new_clean:
+                continue
+            bump = _bump_type(old_clean, new_clean)
+            if bump == "patch" and not args.include_patch:
+                continue
+            changes.append({
+                "library": name,
+                "manifest": m,
+                "ecosystem": target[1] if target else None,
+                "label": _label(m, name),
+                "from": old_clean,
+                "to": new_clean,
+                "bump_type": bump,
+                "diff": None,
+            })
 
-    if args.fetch_diffs and changes:
-        # Parallelize `gh` calls — each _do_diff spends most of its time
-        # waiting on GitHub. 8 workers is a sweet spot: well under the
-        # default 5000/hr rate limit, and most ncu -u bumps touch < 25 deps.
-        # The total time becomes ceil(N/8) * (slowest dep), not N * (avg).
-        worker_count = min(8, len(changes))
-        with ThreadPoolExecutor(max_workers=worker_count) as ex:
-            futures = {
-                # package.json deps are npm by definition — skip PyPI/hex.
-                ex.submit(_do_diff, c["library"], c["from"], c["to"], "npm"): c
-                for c in changes
-            }
+    def _check(c: dict) -> dict:
+        target = _audit_target(c["manifest"], c["library"])
+        if not target:
+            return {"library": c["library"], "from": c["from"], "to": c["to"], "repo": None,
+                    "releases": [], "error": f"no release-notes source for mise tool '{c['library']}' "
+                    "(add it to RUNTIMES, or use a github:owner/repo tool name)"}
+        return _do_diff(target[0], c["from"], c["to"], target[1])[1]
+
+    # Versions that aren't exact ("lts", "26", "latest") can't be diffed;
+    # they're reported, not fetched, and don't count as unchecked.
+    checkable = [c for c in changes if c["bump_type"] != "unknown"]
+    if args.fetch_diffs and checkable:
+        # Parallelize GitHub calls — each _do_diff spends most of its time
+        # waiting on the network. 8 workers stays well under the rate limit
+        # and the total becomes ceil(N/8) * (slowest dep), not N * (avg).
+        with ThreadPoolExecutor(max_workers=min(8, len(checkable))) as ex:
+            futures = {ex.submit(_check, c): c for c in checkable}
             for future in as_completed(futures):
                 c = futures[future]
                 try:
-                    _, diff_result = future.result()
-                    c["diff"] = diff_result
+                    c["diff"] = future.result()
                 except Exception as e:  # noqa: BLE001 — one dep's failure must not sink the audit
                     c["diff"] = {
-                        "library": c["library"],
-                        "from": c["from"],
-                        "to": c["to"],
-                        "repo": None,
-                        "releases": [],
-                        "error": f"worker exception: {e}",
+                        "library": c["library"], "from": c["from"], "to": c["to"],
+                        "repo": None, "releases": [], "error": f"worker exception: {e}",
                     }
 
     # --flag-breaking-only: drop any change that has zero breaking blocks
@@ -1512,7 +1658,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     # A dep whose notes couldn't be fetched is NOT "clear": it's reported as
     # unchecked, so an outage or unresolvable repo can't pass the gate silently.
     unchecked = [
-        {"library": c["library"], "from": c["from"], "to": c["to"],
+        {"library": c["label"], "from": c["from"], "to": c["to"],
          "error": c["diff"]["error"]}
         for c in changes
         if c.get("diff") and c["diff"].get("error")
@@ -1520,9 +1666,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if args.flag_breaking_only:
         changes = [c for c in changes if c.get("diff") and diff_breaking_blocks(c["diff"])]
 
+    first_ref = next(iter(refs.values()))
     report = {
-        "from_ref": prev_ref,
+        "from_ref": first_ref,
         "to_ref": "HEAD",
+        "manifests": refs,
         "include_patch": bool(args.include_patch),
         "flag_breaking_only": bool(args.flag_breaking_only),
         "package_filter": sorted(package_filter) if package_filter else None,
@@ -1544,6 +1692,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
         return exit_code
 
+    span = (
+        f"{first_ref[:8]} and HEAD" if len(set(refs.values())) == 1
+        else "each manifest's previous revision and HEAD ("
+        + ", ".join(f"{m}@{r[:8]}" for m, r in refs.items()) + ")"
+    )
+    arrow_span = span.replace(" and HEAD", " → HEAD", 1)
+    dep_count = sum(len(d) for d in current.values())
+
     def _print_unchecked() -> None:
         if not unchecked:
             return
@@ -1556,7 +1712,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         if unchecked:
             print(
                 f"fresh-docs audit: no breaking-change blocks found between "
-                f"{prev_ref[:8]} and HEAD, but {len(unchecked)} "
+                f"{span}, but {len(unchecked)} "
                 f"dependenc{'ies' if len(unchecked) != 1 else 'y'} couldn't be "
                 "checked — NOT all clear.\n"
             )
@@ -1564,14 +1720,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
         else:
             print(
                 f"fresh-docs audit: no releases with breaking-change blocks "
-                f"between {prev_ref[:8]} and HEAD across "
-                f"{len(cur_deps)} dependencies. All clear."
+                f"between {span} across "
+                f"{dep_count} dependencies. All clear."
             )
         return exit_code
     if not changes and not added and not removed:
         kind = "non-patch changes" if not args.include_patch else "changes"
         print(
-            f"fresh-docs audit: no {kind} between {prev_ref[:8]} and HEAD"
+            f"fresh-docs audit: no {kind} between {span}"
             + (" (within --packages filter)" if package_filter else "")
         )
         return 0
@@ -1580,14 +1736,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
         n = len(changes)
         print(
             f"# fresh-docs audit: {n} bump{'s' if n != 1 else ''} with "
-            f"breaking-change blocks from {prev_ref[:8]} → HEAD\n"
+            f"breaking-change blocks from {arrow_span}\n"
         )
     else:
         total = len(changes) + len(added) + len(removed)
         print(
             f"# fresh-docs audit: {total} change"
             f"{'s' if total != 1 else ''} "
-            f"from {prev_ref[:8]} → HEAD\n"
+            f"from {arrow_span}\n"
         )
     bump_counts: dict[str, int] = {}
     for c in changes:
@@ -1604,7 +1760,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             continue
         print(f"## {kind.title()} bumps ({len(by_bump[kind])})")
         for c in by_bump[kind]:
-            line = f"  - {c['library']}: {c['from']} → {c['to']}"
+            line = f"  - {c['label']}: {c['from']} → {c['to']}"
             d = c.get("diff")
             if d and not d.get("error"):
                 if d.get("releases"):
@@ -1625,6 +1781,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 line += f"  ({source})"
             elif d:
                 line += "  (couldn't check — see below)"
+            elif c["bump_type"] == "unknown" and args.fetch_diffs:
+                line += "  (not an exact version — not diffed)"
             print(line)
             if args.flag_breaking_only and d:
                 for block in diff_breaking_blocks(d):
@@ -1771,16 +1929,17 @@ def main() -> int:
     s_audit = sub.add_parser(
         "audit", parents=[common],
         help=(
-            "diff the project's package.json against a prior commit "
-            "and report dep changes by bump type"
+            "diff the project's dependency manifests (package.json, mix.lock, "
+            "uv.lock, mise.toml, .tool-versions) against a prior commit and "
+            "report changes by bump type"
         ),
     )
     s_audit.add_argument(
         "--since",
         help=(
             "git ref to diff against — any branch, tag, HEAD^/HEAD~n, or sha "
-            "(default: last commit touching package.json if the working tree "
-            "is dirty, else the commit before it)"
+            "(default, per manifest: its last commit if the file is dirty, "
+            "else the commit before its last change)"
         ),
     )
     s_audit.add_argument(
@@ -1811,6 +1970,19 @@ def main() -> int:
         "--json",
         action="store_true",
         help="emit structured output (changes[]) for CI consumption",
+    )
+    s_audit.add_argument(
+        "--manifest",
+        help=(
+            "comma-separated manifests to audit (default: every one present): "
+            + ", ".join(MANIFESTS)
+        ),
+    )
+    s_audit.add_argument(
+        "--all-deps",
+        action="store_true",
+        help="include transitive deps from mix.lock / uv.lock (default: only "
+        "the direct deps named in mix.exs / pyproject.toml)",
     )
     s_audit.set_defaults(func=cmd_audit)
 
