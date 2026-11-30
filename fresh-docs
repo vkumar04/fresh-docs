@@ -21,7 +21,9 @@ Install:
 Subcommands:
   llms <library> [--grep <pat>]    raw llms.txt fetch (no LLM pre-summary)
   page <url>                       browser-UA HTTP GET + HTML strip
-  diff <library> <from> <to>       GH release notes between two semver tags
+  diff <library> [from] [to]       GH release notes between two semver tags
+                                   (omitted versions: installed → latest)
+  version <library>                installed version (mise, node_modules, lockfiles)
   audit [--since <ref>]            package.json bump report since a commit
   check-map                        HEAD-check every URL in LLMS_URL_MAP
   cache path|clear                 where the response cache lives / empty it
@@ -551,7 +553,7 @@ def format_semver(ver: tuple) -> str:
     return s + "-" + ver[3][2] if is_prerelease(ver) else s
 
 
-# Language runtimes / toolchains, as mise / asdf / .tool-versions name them.
+# Language runtimes and dev tools, as mise / asdf / .tool-versions name them.
 # Their names collide with unrelated npm packages (npm `node` →
 # aredridel/node-bin-gen, npm `elixir` → junglefresh/Elixir.js), so auto mode
 # checks this map BEFORE any registry. `--ecosystem npm` still reaches npm.
@@ -564,6 +566,10 @@ RUNTIMES: dict[str, tuple[str, str]] = {
     "bun": ("oven-sh/bun", "bun-v"),
     "deno": ("denoland/deno", "v"),
     "go": ("golang/go", "go"),
+    "rust": ("rust-lang/rust", ""),
+    "uv": ("astral-sh/uv", ""),
+    "ruff": ("astral-sh/ruff", ""),
+    "gh": ("cli/cli", "v"),
 }
 
 
@@ -661,6 +667,8 @@ def resolve_github_repo(
     not fall through — falling through is how a name collision on another
     registry resolves to an unrelated repo. Runtimes (node, elixir, erlang…)
     resolve from RUNTIMES before any registry — see its comment."""
+    if ecosystem == "github":
+        return (library, None, "github") if parse_github_url(library) == library else None
     if ecosystem == "runtime" or (ecosystem == "auto" and library in RUNTIMES):
         rt = RUNTIMES.get(library)
         return (rt[0], None, "runtime") if rt else None
@@ -1109,10 +1117,167 @@ def diff_breaking_blocks(result: dict) -> list[str]:
     return blocks
 
 
+# ── installed / latest versions ───────────────────────────────────
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _pep503(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _from_mise(library: str) -> str | None:
+    if library not in RUNTIMES:
+        return None
+    out, _ = run(["mise", "current", library], timeout=10)
+    # `mise current` prints several space-separated versions when a tool
+    # pins more than one; the first is the one on PATH.
+    v = normalize_runtime_version(library, out.split()[0]) if out else ""
+    return v if parse_semver(v) else None
+
+
+def _from_node_modules(library: str) -> str | None:
+    raw = _read_text(f"node_modules/{library}/package.json")
+    try:
+        return json.loads(raw).get("version") if raw else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _from_package_lock(library: str) -> str | None:
+    raw = _read_text("package-lock.json")
+    try:
+        pkgs = json.loads(raw).get("packages") or {} if raw else {}
+    except json.JSONDecodeError:
+        return None
+    return (pkgs.get(f"node_modules/{library}") or {}).get("version")
+
+
+def _lock_regex(path: str, pattern: str) -> str | None:
+    text = _read_text(path)
+    m = re.search(pattern, text, re.MULTILINE) if text else None
+    return m.group(1) if m else None
+
+
+def _from_python_lock(path: str, library: str) -> str | None:
+    text = _read_text(path) or ""
+    for m in re.finditer(r'^name = "([^"]+)"\nversion = "([^"]+)"', text, re.MULTILINE):
+        if _pep503(m.group(1)) == _pep503(library):
+            return m.group(2)
+    return None
+
+
+def _from_package_json(library: str) -> str | None:
+    pkg = _read_package_json("package.json") if os.path.isfile("package.json") else None
+    if not pkg:
+        return None
+    spec = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}.get(library)
+    v = _strip_semver_prefix(spec) if spec else ""
+    return v if parse_semver(v) else None
+
+
+def installed_version(library: str) -> tuple[str, str, str] | None:
+    """(version, where it was found, ecosystem) for `library` in the
+    project in the current directory, or None. Exact sources (mise,
+    node_modules, lockfiles) beat package.json's declared range."""
+    esc = re.escape(library)
+    probes = [
+        ("mise current", "runtime", lambda: _from_mise(library)),
+        (f"node_modules/{library}", "npm", lambda: _from_node_modules(library)),
+        ("package-lock.json", "npm", lambda: _from_package_lock(library)),
+        # bun.lock: "zod": ["zod@3.23.8", "", {…}, "sha512-…"]
+        ("bun.lock", "npm", lambda: _lock_regex("bun.lock", rf'^\s*"{esc}": \[\s*"{esc}@([^"]+)"')),
+        # pnpm v9 importers: `zod:\n  specifier: ^3\n  version: 3.23.8`
+        ("pnpm-lock.yaml", "npm", lambda: _lock_regex(
+            "pnpm-lock.yaml",
+            rf"^\s+'?{esc}'?:\n\s+specifier: [^\n]+\n\s+version: (\d[^\s(]*)",
+        )),
+        # yarn.lock: `"zod@^3.0.0":\n  version "3.23.8"` (v1) / `version: 3.23.8` (berry)
+        ("yarn.lock", "npm", lambda: _lock_regex(
+            "yarn.lock", rf'^"?{esc}@[^\n]*:\n(?:[ \t]+[^\n]*\n)*?[ \t]+version:? "?([^"\s]+)',
+        )),
+        ("mix.lock", "hex", lambda: _lock_regex("mix.lock", rf'^\s*"{esc}": \{{:hex, :{esc}, "([^"]+)"')),
+        ("uv.lock", "pypi", lambda: _from_python_lock("uv.lock", library)),
+        ("poetry.lock", "pypi", lambda: _from_python_lock("poetry.lock", library)),
+        ("package.json (declared range)", "npm", lambda: _from_package_json(library)),
+    ]
+    for source, ecosystem, probe in probes:
+        v = probe()
+        if v:
+            return v, source, ecosystem
+    return None
+
+
+def latest_version(library: str, ecosystem: str) -> str | None:
+    """Newest stable version from the registry (or GitHub, for runtimes)."""
+    if ecosystem == "auto":
+        ecosystem = "runtime" if library in RUNTIMES else "npm"
+    if ecosystem in ("runtime", "github"):
+        resolved = resolve_github_repo(library, ecosystem)
+        data, _ = gh_api(f"repos/{resolved[0]}/releases/latest") if resolved else (None, "")
+        tag = (data or {}).get("tag_name") or ""
+        ver = runtime_tag_version(library, tag) if ecosystem == "runtime" else parse_semver(tag)
+        return format_semver(ver) if ver else None
+    if ecosystem == "npm":
+        return npm_view(library, "version") or None
+    try:
+        if ecosystem == "pypi":
+            return json.loads(http_get(f"https://pypi.org/pypi/{library}/json"))["info"]["version"]
+        if ecosystem == "hex":
+            return json.loads(http_get(f"https://hex.pm/api/packages/{library}"))["latest_stable_version"]
+    except (OSError, ValueError, KeyError):
+        return None
+    return None
+
+
+def cmd_version(args: argparse.Namespace) -> int:
+    found = installed_version(args.library)
+    if args.json:
+        keys = ("version", "source", "ecosystem")
+        print(json.dumps({"library": args.library, **dict(zip(keys, found or (None,) * 3))}))
+        return 0 if found else 1
+    if not found:
+        print(
+            f"fresh-docs: no installed version of '{args.library}' found here "
+            "(checked mise, node_modules, package-lock.json, bun.lock, pnpm-lock.yaml, "
+            "yarn.lock, mix.lock, uv.lock, poetry.lock, package.json)",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"{found[0]}\t{found[1]}")
+    return 0
+
+
 def cmd_diff(args: argparse.Namespace) -> int:
-    code, result = _do_diff(
-        args.library, args.from_version, args.to_version, args.ecosystem
-    )
+    from_version, to_version, ecosystem = args.from_version, args.to_version, args.ecosystem
+    if not to_version:
+        # One version given → it's the target; diff from what's installed.
+        # None given → installed → latest.
+        found = installed_version(args.library)
+        if not found:
+            print(
+                f"fresh-docs: no installed version of '{args.library}' found here — "
+                "pass both versions: `fresh-docs diff <lib> <from> <to>`",
+                file=sys.stderr,
+            )
+            return 1
+        to_version = from_version
+        from_version, source, found_eco = found
+        if ecosystem == "auto":
+            ecosystem = found_eco
+        to_version = to_version or latest_version(args.library, ecosystem)
+        if not to_version:
+            print(f"fresh-docs: couldn't look up the latest '{args.library}'", file=sys.stderr)
+            return 1
+        print(
+            f"# installed {from_version} ({source}) → {to_version}", file=sys.stderr
+        )
+    code, result = _do_diff(args.library, from_version, to_version, ecosystem)
 
     if args.json:
         print(json.dumps(result, indent=2))
@@ -1577,8 +1742,12 @@ def main() -> int:
         "diff", parents=[common], help="release notes between two semver tags (breaking-change-aware)"
     )
     s_diff.add_argument("library", help="package name (npm, PyPI, or Hex) or runtime (node, elixir, erlang, …)")
-    s_diff.add_argument("from_version", metavar="from", help="e.g. 11.14.0")
-    s_diff.add_argument("to_version", metavar="to", help="e.g. 12.0.0")
+    s_diff.add_argument(
+        "from_version", metavar="from", nargs="?",
+        help="e.g. 11.14.0. With only one version given it's the target and "
+        "`from` is the installed version; with none, installed → latest",
+    )
+    s_diff.add_argument("to_version", metavar="to", nargs="?", help="e.g. 12.0.0")
     s_diff.add_argument(
         "--json",
         action="store_true",
@@ -1586,7 +1755,7 @@ def main() -> int:
     )
     s_diff.add_argument(
         "--ecosystem",
-        choices=("auto", "npm", "pypi", "hex", "runtime"),
+        choices=("auto", "npm", "pypi", "hex", "runtime", "github"),
         default="auto",
         help=(
             "registry to resolve the package's GitHub repo through "
@@ -1594,6 +1763,7 @@ def main() -> int:
             "when the name is claimed in several registries, e.g. `ecto`). "
             "Runtimes are the mise/.tool-versions names: "
             + ", ".join(sorted(RUNTIMES))
+            + ". `github` takes an owner/repo as the library"
         ),
     )
     s_diff.set_defaults(func=cmd_diff)
@@ -1649,6 +1819,14 @@ def main() -> int:
         help="HEAD-check every URL in the built-in llms.txt map (exit 2 on dead entries)",
     )
     s_check.set_defaults(func=cmd_check_map)
+
+    s_version = sub.add_parser(
+        "version", parents=[common],
+        help="installed version of a library in this project (mise, node_modules, lockfiles)",
+    )
+    s_version.add_argument("library")
+    s_version.add_argument("--json", action="store_true")
+    s_version.set_defaults(func=cmd_version)
 
     s_cache = sub.add_parser("cache", parents=[common], help="show or clear the response cache")
     s_cache.add_argument("action", choices=("path", "clear"))
