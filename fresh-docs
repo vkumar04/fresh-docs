@@ -43,9 +43,12 @@ from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
 UA = "Mozilla/5.0 (compatible; fresh-docs/1.0)"
-TIMEOUT_S = 15
+# Per-socket-op timeout. Some llms.txt files are generated on demand and
+# take a while to send the first byte (ai-sdk.dev: ~19s TTFB for 5.7MB as of
+# 2026-11-30). Override with FRESH_DOCS_TIMEOUT=<seconds>.
+TIMEOUT_S = int(os.environ.get("FRESH_DOCS_TIMEOUT", "60"))
 
-# Verified 2026-05-25 via HEAD requests. Patch entries that flip to 404.
+# Verified 2026-11-30 via `fresh-docs check-map`. Patch entries that flip to 404.
 # Mapped by both npm-package name AND tool name where they differ — so
 # `fresh-docs llms uv` and `fresh-docs llms @tanstack/react-query` both work.
 LLMS_URL_MAP: dict[str, str] = {
@@ -387,6 +390,45 @@ def format_semver(ver: tuple) -> str:
     return s + "-" + ver[3][2] if is_prerelease(ver) else s
 
 
+# Language runtimes / toolchains, as mise / asdf / .tool-versions name them.
+# Their names collide with unrelated npm packages (npm `node` →
+# aredridel/node-bin-gen, npm `elixir` → junglefresh/Elixir.js), so auto mode
+# checks this map BEFORE any registry. `--ecosystem npm` still reaches npm.
+# Value: (GitHub repo, tag prefix in front of the version).
+RUNTIMES: dict[str, tuple[str, str]] = {
+    "node": ("nodejs/node", "v"),
+    "elixir": ("elixir-lang/elixir", "v"),
+    "erlang": ("erlang/otp", "OTP-"),
+    "python": ("python/cpython", "v"),
+    "bun": ("oven-sh/bun", "bun-v"),
+    "deno": ("denoland/deno", "v"),
+    "go": ("golang/go", "go"),
+}
+
+
+def normalize_runtime_version(library: str, version: str) -> str:
+    """mise version string → x.y.z. Strips a pasted tag prefix (`OTP-28.5`),
+    elixir's OTP suffix (`1.20.2-otp-28`), and pads two-part versions
+    (erlang `28.5` → `28.5.0`). Four-part erlang patch versions (`27.3.4.2`)
+    are left as-is and fail semver parsing — no lossy guess."""
+    prefix = RUNTIMES[library][1] if library in RUNTIMES else ""
+    v = version.strip()
+    if prefix and v.startswith(prefix):
+        v = v[len(prefix):]
+    v = re.sub(r"-otp-\d+$", "", v)
+    if re.fullmatch(r"\d+\.\d+", v):
+        v += ".0"
+    return v
+
+
+def runtime_tag_version(library: str, tag: str) -> tuple | None:
+    """Parsed semver for a runtime tag (`OTP-28.5`, `bun-v1.3.2`, `go1.25.4`),
+    or None when the tag isn't a release of this runtime."""
+    if not tag.startswith(RUNTIMES[library][1]):
+        return None
+    return parse_semver(normalize_runtime_version(library, tag))
+
+
 def tag_matches_library(tag: str, library: str) -> bool:
     """
     For monorepo tags like `ai@6.0.191` or `@ai-sdk/anthropic@3.0.79`,
@@ -456,7 +498,11 @@ def resolve_github_repo(
     when the name is claimed in several registries (npm's `ecto` vs
     Elixir's `ecto`). If npm KNOWS the package, auto mode trusts it and does
     not fall through — falling through is how a name collision on another
-    registry resolves to an unrelated repo."""
+    registry resolves to an unrelated repo. Runtimes (node, elixir, erlang…)
+    resolve from RUNTIMES before any registry — see its comment."""
+    if ecosystem == "runtime" or (ecosystem == "auto" and library in RUNTIMES):
+        rt = RUNTIMES.get(library)
+        return (rt[0], None, "runtime") if rt else None
     if ecosystem in ("auto", "npm"):
         found = _npm_repository(library, version)
         if found:
@@ -603,14 +649,21 @@ def npm_published_versions(library: str) -> list[str]:
     return [v for v in data if isinstance(v, str)] if isinstance(data, list) else []
 
 
-def _tag_candidates(library: str, version: str) -> list[str]:
+def _tag_candidates(library: str, version: str, registry: str = "") -> list[str]:
+    if registry == "runtime":
+        # erlang tags two-part versions unpadded: OTP-28.5, not OTP-28.5.0
+        prefix = RUNTIMES[library][1]
+        short = version[:-2] if version.count(".") == 2 and version.endswith(".0") else version
+        return list(dict.fromkeys([f"{prefix}{version}", f"{prefix}{short}"]))
     return [f"v{version}", version, f"{library}@{version}", f"{library}@v{version}"]
 
 
-def _existing_tags(owner_repo: str, library: str, version: str) -> list[str]:
+def _existing_tags(
+    owner_repo: str, library: str, version: str, registry: str = ""
+) -> list[str]:
     """Tag names that actually exist for `version`, in candidate order."""
     found = []
-    for tag in _tag_candidates(library, version):
+    for tag in _tag_candidates(library, version, registry):
         out, _ = run(
             ["gh", "api", f"repos/{owner_repo}/git/ref/tags/{tag}", "--jq", ".ref"],
             timeout=15,
@@ -675,6 +728,11 @@ def _do_diff(
         "no_notes": None,
         "error": None,
     }
+
+    if library in RUNTIMES and ecosystem in ("auto", "runtime"):
+        from_version = normalize_runtime_version(library, from_version)
+        to_version = normalize_runtime_version(library, to_version)
+        result["from"], result["to"] = from_version, to_version
 
     from_v = parse_semver(from_version)
     to_v = parse_semver(to_version)
@@ -776,13 +834,15 @@ def _do_diff(
         result["error"] = f"couldn't parse gh output: {e}"
         return 3, result
 
+    runtime = registry == "runtime"
+
     def _in_range(tag: str) -> tuple | None:
-        ver = parse_semver(tag)
+        ver = runtime_tag_version(library, tag) if runtime else parse_semver(tag)
         if not ver or not (from_v < ver <= to_v):
             return None
         if is_prerelease(ver) and not want_pre:
             return None
-        if not tag_matches_library(tag, library):
+        if not runtime and not tag_matches_library(tag, library):
             return None
         return ver
 
@@ -839,13 +899,13 @@ def _do_diff(
         result["lookup"] = "list"
         return 0, result
 
-    to_tags = _existing_tags(owner_repo, library, to_version)
+    to_tags = _existing_tags(owner_repo, library, to_version, registry)
     fallback = _changelog_fallback(owner_repo, to_tags, directory, from_v, to_v)
     if fallback:
         result["changelog_fallback"] = fallback
         return 0, result
 
-    from_tags = _existing_tags(owner_repo, library, from_version)
+    from_tags = _existing_tags(owner_repo, library, from_version, registry)
     if from_tags and to_tags:
         commits = _commits_fallback(owner_repo, from_tags[0], to_tags[0])
         if commits:
@@ -1093,7 +1153,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 try:
                     _, diff_result = future.result()
                     c["diff"] = diff_result
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 — one dep's failure must not sink the audit
                     c["diff"] = {
                         "library": c["library"],
                         "from": c["from"],
@@ -1316,7 +1376,7 @@ def main() -> int:
     s_diff = sub.add_parser(
         "diff", help="release notes between two semver tags (breaking-change-aware)"
     )
-    s_diff.add_argument("library", help="package name (npm, PyPI, or Hex)")
+    s_diff.add_argument("library", help="package name (npm, PyPI, or Hex) or runtime (node, elixir, erlang, …)")
     s_diff.add_argument("from_version", metavar="from", help="e.g. 11.14.0")
     s_diff.add_argument("to_version", metavar="to", help="e.g. 12.0.0")
     s_diff.add_argument(
@@ -1326,12 +1386,14 @@ def main() -> int:
     )
     s_diff.add_argument(
         "--ecosystem",
-        choices=("auto", "npm", "pypi", "hex"),
+        choices=("auto", "npm", "pypi", "hex", "runtime"),
         default="auto",
         help=(
             "registry to resolve the package's GitHub repo through "
-            "(default: auto = npm → PyPI → hex.pm; pass explicitly when the "
-            "name is claimed in several registries, e.g. `ecto`)"
+            "(default: auto = runtimes → npm → PyPI → hex.pm; pass explicitly "
+            "when the name is claimed in several registries, e.g. `ecto`). "
+            "Runtimes are the mise/.tool-versions names: "
+            + ", ".join(sorted(RUNTIMES))
         ),
     )
     s_diff.set_defaults(func=cmd_diff)

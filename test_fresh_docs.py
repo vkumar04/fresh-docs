@@ -454,5 +454,60 @@ class FlagBreakingExitCodeTests(unittest.TestCase):
         self.assertIn("- gone", out.getvalue())
 
 
+class RuntimeTests(unittest.TestCase):
+    def test_normalize_mise_versions(self):
+        n = fd.normalize_runtime_version
+        self.assertEqual(n("elixir", "1.20.2-otp-28"), "1.20.2")
+        self.assertEqual(n("erlang", "28.5"), "28.5.0")
+        self.assertEqual(n("erlang", "OTP-28.5"), "28.5.0")
+        self.assertEqual(n("node", "26.9.0"), "26.9.0")
+        self.assertIsNone(fd.parse_semver(n("erlang", "27.3.4.2")))  # no lossy guess
+
+    def test_runtime_tag_version(self):
+        self.assertEqual(fd.runtime_tag_version("erlang", "OTP-28.5")[:3], (28, 5, 0))
+        self.assertEqual(fd.runtime_tag_version("bun", "bun-v1.3.2")[:3], (1, 3, 2))
+        self.assertEqual(fd.runtime_tag_version("go", "go1.25.4")[:3], (1, 25, 4))
+        self.assertIsNone(fd.runtime_tag_version("go", "weekly.2011-01-01"))
+        self.assertIsNone(fd.runtime_tag_version("erlang", "v28.5.0"))
+
+    def test_tag_candidates_unpadded_for_erlang(self):
+        self.assertEqual(fd._tag_candidates("erlang", "28.5.0", "runtime"), ["OTP-28.5.0", "OTP-28.5"])
+        self.assertEqual(fd._tag_candidates("node", "26.9.1", "runtime"), ["v26.9.1"])
+
+    def test_runtimes_beat_npm_name_collisions(self):
+        real = fd._npm_repository
+        fd._npm_repository = lambda lib, ver: ("https://github.com/aredridel/node-bin-gen", None)
+        try:
+            self.assertEqual(fd.resolve_github_repo("node", "auto"), ("nodejs/node", None, "runtime"))
+            self.assertEqual(fd.resolve_github_repo("node", "npm"), ("aredridel/node-bin-gen", None, "npm"))
+            self.assertIsNone(fd.resolve_github_repo("zod", "runtime"))
+        finally:
+            fd._npm_repository = real
+
+    def test_diff_erlang_from_mise_versions(self):
+        real = (fd.run, fd.resolve_github_repo, fd.npm_published_versions)
+        fd.resolve_github_repo = lambda lib, eco="auto", ver=None: ("erlang/otp", None, "runtime")
+        fd.npm_published_versions = lambda lib: self.fail("runtimes must not hit npm")
+        tags = ["OTP-28.4", "OTP-28.5", "OTP-28.6", "OTP-29.0-rc1", "OTP-27.3.4.2"]
+        listing = json.dumps([{"tagName": t, "publishedAt": ""} for t in tags])
+        bodies = {"OTP-28.5": "## Potential Incompatibilities\n- x", "OTP-28.6": "fixes"}
+
+        def fake_run(argv, timeout=15):
+            if argv[:3] == ["gh", "release", "list"]:
+                return listing, ""
+            if argv[:3] == ["gh", "release", "view"]:
+                return (bodies[argv[3]], "") if argv[3] in bodies else ("", "not found")
+            return "", "unexpected"
+
+        fd.run = fake_run
+        try:
+            code, r = fd._do_diff("erlang", "28.4", "28.6")
+        finally:
+            fd.run, fd.resolve_github_repo, fd.npm_published_versions = real
+        self.assertEqual(code, 0)
+        self.assertEqual((r["from"], r["to"]), ("28.4.0", "28.6.0"))
+        self.assertEqual([x["tag"] for x in r["releases"]], ["OTP-28.5", "OTP-28.6"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

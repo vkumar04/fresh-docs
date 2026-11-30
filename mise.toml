@@ -1,0 +1,34 @@
+# Dev tooling for fresh-docs. `mise install` once, then `mise run <task>`.
+# The CLI itself only needs some `uv` on PATH (see the shebang) — mise is
+# optional for users, this file is for working on the repo.
+
+[tools]
+uv = "0.13.10"
+ruff = "0.17.6"
+
+[tasks.test]
+description = "Unit tests on the oldest supported Python (3.10) and the newest"
+run = [
+  "uv run --no-project --python 3.10 python test_fresh_docs.py",
+  "uv run --no-project --python 3.14 python test_fresh_docs.py",
+]
+
+[tasks.lint]
+description = "Ruff over the CLI and tests"
+run = "ruff check fresh-docs test_fresh_docs.py"
+
+[tasks.check-map]
+description = "Verify every llms.txt URL in LLMS_URL_MAP (exit 2 if any are dead)"
+run = "./fresh-docs check-map"
+
+[tasks.ci]
+description = "lint + test"
+depends = ["lint", "test"]
+
+[tasks.install]
+description = "Copy the CLI to ~/.local/bin and SKILL.md to ~/.claude/skills/fresh-docs"
+run = [
+  "install -m 755 fresh-docs ~/.local/bin/fresh-docs",
+  "mkdir -p ~/.claude/skills/fresh-docs",
+  "install -m 644 SKILL.md ~/.claude/skills/fresh-docs/SKILL.md",
+]

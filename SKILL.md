@@ -50,6 +50,15 @@ grep -m1 "<lib>@" bun.lock
 grep -m1 "<lib>" mix.lock          # {:hex, :<lib>, "1.2.3", ...}
 ```
 
+For **language runtimes** (node, elixir, erlang, python, bun, deno, go) the version lives in mise, not a lockfile:
+
+```bash
+mise current <tool>                # version active in this directory (mise.toml / .tool-versions)
+mise ls <tool>                     # every installed version — the old one is the "from" after `mise upgrade`
+```
+
+mise's version strings can go straight to `fresh-docs diff`, which normalizes them: `1.20.2-otp-28` → `1.20.2` for elixir, and `28.5` → `28.5.0` for erlang (its tags are `OTP-28.5`).
+
 If the user names a library without a version, default to whatever's installed. If they're considering a library not yet installed, default to "latest" via `npm view <lib> version` (or `https://hex.pm/api/packages/<lib>` → `latest_stable_version` for Elixir).
 
 ### Step 1 — Try llms.txt first (raw `curl` or `fresh-docs` CLI, NOT WebFetch)
@@ -108,6 +117,8 @@ The everyday `ncu -u` case: "I just bumped @testcontainers/postgresql 11.14 → 
 fresh-docs diff @testcontainers/postgresql 11.14.0 12.0.0
 fresh-docs diff ai 5.0.44 6.0.0 --json          # structured releases[].breaking_blocks
 fresh-docs diff ecto 3.12.0 3.13.0 --ecosystem hex   # force registry on name collisions
+fresh-docs diff elixir 1.20.2-otp-28 1.20.5-otp-29   # runtime, versions as `mise ls` prints them
+fresh-docs diff erlang 28.5 29.1.2                   # erlang/otp OTP-* tags
 ```
 
 The CLI:
@@ -120,6 +131,7 @@ The CLI:
    - `CHANGELOG.md` on the default branch, accepted only if it has a heading in range — radix-ui, which publishes no releases or version tags.
    - Commit subjects between the two tags via the compare API (conventional-commit `!:` / `BREAKING` subjects count as breaking) — prisma/orm, which tags but writes no notes.
 6. `@types/*` short-circuits as "no release notes upstream" — DefinitelyTyped never publishes any.
+7. Runtimes (`node`, `elixir`, `erlang`, `python`, `bun`, `deno`, `go`) resolve to their own repos (nodejs/node, elixir-lang/elixir, erlang/otp, …) **before** npm is consulted — npm has unrelated packages with those names. `--ecosystem npm` reaches the npm package if you really mean it. Four-part erlang patch tags (`OTP-27.3.4.2`) aren't semver and are skipped. Erlang notes say "POTENTIAL INCOMPATIBILITIES" rather than "Breaking", so read the bodies rather than trusting an empty `breaking_blocks`.
 
 **Auditing a whole `package.json` bump at once** — right after `ncu -u`, before committing:
 
@@ -151,7 +163,7 @@ Version-pinned to whatever's installed. Lower signal than the GitHub README at t
 
 Skip the registry roundtrip when the library is one of these — go straight to the known URL.
 
-URLs verified 2026-07-08 via `fresh-docs check-map` (which also catches 200-status HTML fallback pages). Re-run `fresh-docs check-map` when in doubt and update this table + `LLMS_URL_MAP` in the CLI together — they are two copies of the same map.
+URLs verified 2026-11-30 via `fresh-docs check-map` (which also catches 200-status HTML fallback pages). Re-run `fresh-docs check-map` when in doubt and update this table + `LLMS_URL_MAP` in the CLI together — they are two copies of the same map.
 
 | Library | Docs root | llms.txt path |
 |---|---|---|
