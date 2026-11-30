@@ -20,7 +20,7 @@ Works across **npm, PyPI, and Hex** — Elixir packages resolve through hex.pm, 
 
 The CLI is a single-file Python 3.10+ script with a PEP 723 inline-metadata block and a `#!/usr/bin/env -S uv run --script` shebang. It launches via `uv` with zero `pip install` overhead.
 
-**Prerequisite**: `uv` (`brew install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`).
+**Prerequisite**: `uv` on PATH — any install works: `mise use -g uv`, `brew install uv`, or `curl -LsSf https://astral.sh/uv/install.sh | sh`. With mise, make sure non-interactive shells (Claude Code's Bash tool) see it too: `eval "$(mise activate zsh --shims)"` for non-interactive shells, or put `~/.local/share/mise/shims` on PATH.
 
 ```bash
 mkdir -p ~/.local/bin
@@ -60,7 +60,8 @@ fresh-docs page <url>
 # GitHub release notes between two semver tags (breaking-change-aware).
 # No releases? Falls back to CHANGELOG.md sliced to the range (at the tag, then
 # the default branch), then to commit subjects between the two tags.
-fresh-docs diff <library> <fromVersion> <toVersion> [--json] [--ecosystem npm|pypi|hex]
+# Also works for runtimes managed by mise: node, elixir, erlang, python, bun, deno, go.
+fresh-docs diff <library> <fromVersion> <toVersion> [--json] [--ecosystem npm|pypi|hex|runtime]
 
 # Audit every package.json dep bump since a commit (dirty tree → diffs against HEAD)
 fresh-docs audit [--since <ref>] [--include-patch] [--packages a,b] [--fetch-diffs] [--json]
@@ -82,6 +83,7 @@ fresh-docs page "https://react-hook-form.com/docs/useform"    # site that 403s W
 fresh-docs page "https://hexdocs.pm/phoenix/routing.html"     # HexDocs page without llms.txt
 fresh-docs diff @testcontainers/postgresql 11.14.0 12.0.0     # v11→v12 breaking changes
 fresh-docs diff ecto 3.12.0 3.13.0 --ecosystem hex            # Elixir; name also exists on npm
+fresh-docs diff elixir 1.20.2-otp-28 1.20.5-otp-29             # after `mise upgrade elixir` — mise version strings OK
 fresh-docs audit --flag-breaking-only                          # post-`ncu -u` CI gate
 ```
 
@@ -98,7 +100,7 @@ For a given library + topic, tries sources in order of signal density and stops 
 5. npm registry README                           ← bare minimum, but version-pinned
 ```
 
-The skill ships a vetted map of canonical `llms.txt` endpoints (20+ libraries across npm, PyPI, and Hex, verified 2026-07-08 via `fresh-docs check-map`) and known fallback paths for the libraries we ship most often. Unmapped libraries auto-discover across npm → PyPI → hex.pm with a liveness check on each candidate.
+The skill ships a vetted map of canonical `llms.txt` endpoints (20+ libraries across npm, PyPI, and Hex, verified 2026-11-30 via `fresh-docs check-map`) and known fallback paths for the libraries we ship most often. Unmapped libraries auto-discover across npm → PyPI → hex.pm with a liveness check on each candidate.
 
 ## When to use it
 
@@ -143,7 +145,16 @@ fresh-docs check-map
 python3 test_fresh_docs.py
 ```
 
-Stdlib-only `unittest` covering semver/tag parsing (including Changesets `@scope/pkg@1.2.3` tags and §11 pre-release ordering), GitHub URL parsing (dotted repo names like `vercel/next.js`), version-pinned repo resolution, CHANGELOG range slicing, the diff fallback chain (direct lookup → release list → CHANGELOG → commits) with `gh` mocked, breaking-block extraction, bump classification, HTML-fallback detection, and the `--flag-breaking-only` exit-code contract (including unchecked deps).
+Or with [mise](https://mise.jdx.dev) (pins uv + ruff via `mise.toml`):
+
+```bash
+mise install
+mise run ci          # ruff + tests on Python 3.10 (minimum) and 3.14
+mise run check-map   # live-verify the llms.txt map
+mise run install     # copy the CLI + SKILL.md into ~/.local/bin and ~/.claude/skills
+```
+
+Stdlib-only `unittest` covering semver/tag parsing (including Changesets `@scope/pkg@1.2.3` tags and §11 pre-release ordering), GitHub URL parsing (dotted repo names like `vercel/next.js`), version-pinned repo resolution, CHANGELOG range slicing, the diff fallback chain (direct lookup → release list → CHANGELOG → commits) with `gh` mocked, breaking-block extraction, bump classification, runtime resolution and mise version normalization, HTML-fallback detection, and the `--flag-breaking-only` exit-code contract (including unchecked deps).
 
 ## License
 
