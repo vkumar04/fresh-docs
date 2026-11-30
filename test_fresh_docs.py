@@ -593,5 +593,36 @@ class GhApiTests(unittest.TestCase):
         self.assertEqual([c for c in gh.calls if c[0] == "list"], [("list", 1), ("list", 2)])
 
 
+class BreakingHintTests(unittest.TestCase):
+    def test_erlang_potential_incompatibility_entries(self):
+        body = (
+            "# HIGHLIGHTS\n\n- New rand:shuffle/1.\n\n  Own Id: OTP-19826\n\n"
+            "- `.` is now last in the code path.\n\n  Own Id: OTP-19842\n\n"
+            "  \\*\\*\\* POTENTIAL INCOMPATIBILITY \\*\\*\\*\n\n- Another fix.\n"
+        )
+        blocks = fd.breaking_blocks_in(body, "erlang/otp")
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("code path", blocks[0])
+        self.assertEqual(fd.breaking_blocks_in(body), [])  # generic rules alone miss it
+
+    def test_node_section_and_semver_major_lines_not_double_counted(self):
+        body = (
+            "### Notable Changes\n\n#### Deprecations and Removals\n\n"
+            "* [abc] - **(SEMVER-MAJOR)** **http**: remove writeHeader\n\n"
+            "### Commits\n\n* [def] - **(SEMVER-MAJOR)** **stream**: remove _stream_*\n"
+            "* [123] - **fs**: small fix\n"
+        )
+        blocks = fd.breaking_blocks_in(body, "nodejs/node")
+        self.assertEqual(len(blocks), 2)
+        self.assertTrue(blocks[0].startswith("#### Deprecations and Removals"))
+        self.assertIn("_stream_", blocks[1])
+
+    def test_elixir_numbered_hard_deprecations_heading(self):
+        body = "### 1. Enhancements\n- a\n### 4. Hard deprecations\n- `foo/1` removed\n"
+        blocks = fd.breaking_blocks_in(body, "elixir-lang/elixir")
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("foo/1", blocks[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

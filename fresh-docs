@@ -691,8 +691,43 @@ _BREAKING_BLOCK_RE = re.compile(
 )
 
 
-def breaking_blocks_in(text: str) -> list[str]:
-    return [m.group(0).strip() for m in _BREAKING_BLOCK_RE.finditer(text or "")]
+# Projects that don't say "Breaking". `headings`: extra heading keywords,
+# matched like the generic ones (the heading's whole section is the block).
+# `entries`: a marker inside a top-level list item; the whole item is the
+# block. Formats checked against real release bodies on 2026-11-30.
+BREAKING_HINTS: dict[str, dict[str, list[str]]] = {
+    # Each affected entry ends with `\*\*\* POTENTIAL INCOMPATIBILITY \*\*\*`.
+    "erlang/otp": {"entries": [r"POTENTIAL INCOMPATIBILIT"]},
+    # CHANGELOG sections "### 4. Hard deprecations"; older releases also
+    # use "Backwards incompatible changes".
+    "elixir-lang/elixir": {"headings": [r"hard deprecations", r"backwards?[- ]incompatible"]},
+    # "#### Deprecations and Removals" under Notable Changes, plus
+    # `**(SEMVER-MAJOR)**` on each commit line.
+    "nodejs/node": {"headings": [r"deprecations and removals"], "entries": [r"\(SEMVER-MAJOR\)"]},
+}
+
+_ENTRY_SPLIT_RE = re.compile(r"(?m)^(?=[-*] |#{1,6}\s)")
+
+
+def breaking_blocks_in(text: str, repo: str | None = None) -> list[str]:
+    text = text or ""
+    blocks = [m.group(0).strip() for m in _BREAKING_BLOCK_RE.finditer(text)]
+    hints = BREAKING_HINTS.get(repo or "", {})
+    if hints.get("headings"):
+        heading_re = re.compile(
+            r"(?m)^(#{1,4})\s*[^\w\n]*(?:\d+\.\s*)?(?:"
+            + "|".join(hints["headings"])
+            + r")\b[\s\S]*?(?=^#{1,4}\s|\Z)",
+            re.IGNORECASE,
+        )
+        blocks += [m.group(0).strip() for m in heading_re.finditer(text)]
+    for pattern in hints.get("entries", []):
+        marker = re.compile(pattern, re.IGNORECASE)
+        for entry in _ENTRY_SPLIT_RE.split(text):
+            entry = entry.strip()
+            if entry[:1] in "-*" and marker.search(entry) and not any(entry in b for b in blocks):
+                blocks.append(entry)
+    return blocks
 
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -782,7 +817,7 @@ def _changelog_fallback(
                 "pinned": pinned,
                 "sliced": section is not None,
                 "content": body,
-                "breaking_blocks": breaking_blocks_in(body),
+                "breaking_blocks": breaking_blocks_in(body, owner_repo),
             }
     return None
 
@@ -930,7 +965,7 @@ def _do_diff(
             "tag": tag,
             "version": format_semver(ver),
             "body": body,
-            "breaking_blocks": breaking_blocks_in(body),
+            "breaking_blocks": breaking_blocks_in(body, owner_repo),
         })
 
     # Fast path: npm lists every published version, so a small range can be
