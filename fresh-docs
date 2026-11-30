@@ -9,6 +9,10 @@ fresh-docs — pull authoritative, version-current library docs.
 Single-file CLI, stdlib-only. The PEP 723 metadata block above lets `uv`
 launch this script directly via the shebang — no `pip install` needed.
 
+GitHub calls use `gh api` when gh is logged in, else plain HTTPS (with
+$GH_TOKEN / $GITHUB_TOKEN if set). Responses are cached for 15 minutes in
+$XDG_CACHE_HOME/fresh-docs (FRESH_DOCS_CACHE_TTL=<seconds>, 0 = off).
+
 Install:
   # Shebang + uv. Pin to a known-good revision in CI if you want stability.
   curl -fsSL https://raw.githubusercontent.com/vkumar04/fresh-docs/main/fresh-docs \
@@ -20,26 +24,31 @@ Subcommands:
   diff <library> <from> <to>       GH release notes between two semver tags
   audit [--since <ref>]            package.json bump report since a commit
   check-map                        HEAD-check every URL in LLMS_URL_MAP
+  cache path|clear                 where the response cache lives / empty it
 
 Exit codes:
   0   success
   1   bad input / unresolved library / breaking bumps found (--flag-breaking-only)
   2   HTTP non-200 from upstream / dead map entries (check-map) /
       deps whose notes couldn't be fetched (--flag-breaking-only)
-  3   subprocess failed (npm / gh)
+  3   GitHub API / subprocess failed
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 from urllib.request import Request, urlopen
 
 UA = "Mozilla/5.0 (compatible; fresh-docs/1.0)"
@@ -92,8 +101,51 @@ LLMS_URL_MAP: dict[str, str] = {
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+\.md)\)")
 
 
+# ── cache ─────────────────────────────────────────────────────────
+# A short-lived disk cache, so `--grep`-ing the same 5.7MB llms.txt three
+# times in a row doesn't cost three 35s downloads. 15 minutes keeps the
+# "fresh" promise. FRESH_DOCS_CACHE_TTL=0 or `--no-cache` disables it.
+# check-map and liveness checks never read it — they must hit the network.
+CACHE_TTL_S = int(os.environ.get("FRESH_DOCS_CACHE_TTL", "900"))
+CACHE_DIR = Path(
+    os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+) / "fresh-docs"
+
+
+def _cache_file(key: str) -> Path:
+    return CACHE_DIR / hashlib.sha256(key.encode()).hexdigest()
+
+
+def cache_get(key: str) -> str | None:
+    if CACHE_TTL_S <= 0:
+        return None
+    path = _cache_file(key)
+    try:
+        if time.time() - path.stat().st_mtime > CACHE_TTL_S:
+            return None
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def cache_put(key: str, text: str) -> None:
+    if CACHE_TTL_S <= 0:
+        return
+    path = _cache_file(key)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)  # atomic: parallel audit workers never see half a file
+    except OSError:
+        pass  # a cache that can't write is just a slower run
+
+
 def http_get(url: str) -> str:
     """GET a URL with a real UA. Raises HTTPError on non-2xx."""
+    cached = cache_get(url)
+    if cached is not None:
+        return cached
     req = Request(
         url,
         headers={
@@ -102,7 +154,9 @@ def http_get(url: str) -> str:
         },
     )
     with urlopen(req, timeout=TIMEOUT_S) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        text = resp.read().decode("utf-8", errors="replace")
+    cache_put(url, text)
+    return text
 
 
 def run(argv: list[str], timeout: int = 15) -> tuple[str, str]:
@@ -118,6 +172,113 @@ def run(argv: list[str], timeout: int = 15) -> tuple[str, str]:
     if proc.returncode != 0:
         return "", (proc.stderr or "").strip()
     return proc.stdout.strip(), (proc.stderr or "").strip()
+
+
+# ── GitHub API ────────────────────────────────────────────────────
+# Every GitHub call goes through gh_api(). It prefers `gh api` (the user's
+# login, 5000 req/hr) and falls back to plain HTTPS against api.github.com
+# when gh is missing or its token is dead — using $GH_TOKEN / $GITHUB_TOKEN
+# if set, else unauthenticated (60 req/hr: enough for a few diffs, not for
+# paging through next.js's 5000 releases, so page caps shrink to match).
+_gh_backend: str | None = None  # "gh" | "http", decided on first call
+
+
+def _github_token() -> str | None:
+    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+
+
+def github_authenticated() -> bool:
+    return _gh_backend == "gh" or bool(_github_token())
+
+
+def _http_api(path: str) -> tuple[Any, str]:
+    headers = {
+        "User-Agent": UA,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = _github_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        with urlopen(
+            Request(f"https://api.github.com/{path}", headers=headers), timeout=TIMEOUT_S
+        ) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace")), ""
+    except HTTPError as e:
+        if e.code in (403, 429) and e.headers.get("X-RateLimit-Remaining") == "0":
+            limit = e.headers.get("X-RateLimit-Limit", "?")
+            return None, (
+                f"GitHub API rate limit hit ({limit}/hr"
+                + ("" if token else ", unauthenticated")
+                + ") — run `gh auth login` or set GH_TOKEN"
+            )
+        return None, f"HTTP {e.code} from api.github.com/{path}"
+    except (OSError, ValueError) as e:
+        return None, f"api.github.com/{path}: {e}"
+
+
+def _gh_cli_api(path: str) -> tuple[Any, str]:
+    out, err = run(["gh", "api", path], timeout=60)
+    if not out:
+        return None, err or "gh api returned nothing"
+    try:
+        return json.loads(out), ""
+    except json.JSONDecodeError as e:
+        return None, f"couldn't parse gh output: {e}"
+
+
+def _gh_unusable(err: str) -> bool:
+    """gh itself is broken (absent / logged out / dead token), as opposed
+    to GitHub answering 404 for something that doesn't exist."""
+    e = err.lower()
+    return any(s in e for s in (
+        "no such file", "not found: 'gh'", "errno 2", "401", "bad credentials",
+        "gh auth login", "requires authentication", "not logged in",
+    ))
+
+
+def gh_api(path: str) -> tuple[Any, str]:
+    """GET a GitHub REST path (`repos/o/r/releases/tags/v1`). Returns
+    (parsed JSON, "") or (None, error). Successful responses are cached."""
+    global _gh_backend
+    key = f"github-api:{path}"
+    cached = cache_get(key)
+    if cached is not None:
+        return json.loads(cached), ""
+    if _gh_backend is None:
+        _gh_backend = "gh"
+    data, err = (None, "")
+    if _gh_backend == "gh":
+        data, err = _gh_cli_api(path)
+        if data is None and _gh_unusable(err):
+            _gh_backend = "http"  # races between audit workers are benign
+    if _gh_backend == "http":
+        data, err = _http_api(path)
+    if data is not None:
+        cache_put(key, json.dumps(data))
+    return data, err
+
+
+def gh_api_pages(path: str, stop=None) -> tuple[list, str, bool]:
+    """Page through a list endpoint 100 at a time. Returns (items, error,
+    capped). Stops on a short page, when `stop(page)` says so, or at the
+    page cap (50 authenticated, 5 unauthenticated) — `capped` tells the
+    caller the window may hide older items."""
+    items: list = []
+    sep = "&" if "?" in path else "?"
+    for page in range(1, 10_000):
+        if page > (50 if github_authenticated() else 5):
+            return items, "", True
+        data, err = gh_api(f"{path}{sep}per_page=100&page={page}")
+        if data is None:
+            return items, ("" if items else err), False
+        if not isinstance(data, list):
+            return items, f"expected a list from {path}", False
+        items += data
+        if len(data) < 100 or (stop and stop(data)):
+            return items, "", False
+    return items, "", True
 
 
 def npm_view(package: str, *fields: str) -> str:
@@ -664,11 +825,8 @@ def _existing_tags(
     """Tag names that actually exist for `version`, in candidate order."""
     found = []
     for tag in _tag_candidates(library, version, registry):
-        out, _ = run(
-            ["gh", "api", f"repos/{owner_repo}/git/ref/tags/{tag}", "--jq", ".ref"],
-            timeout=15,
-        )
-        if out == f"refs/tags/{tag}":
+        data, _ = gh_api(f"repos/{owner_repo}/git/ref/tags/{quote(tag, safe='/@')}")
+        if isinstance(data, dict) and data.get("ref") == f"refs/tags/{tag}":
             found.append(tag)
     return found
 
@@ -680,25 +838,20 @@ def _commits_fallback(owner_repo: str, base: str, head: str) -> dict | None:
     """Commit subjects between two tags. Last resort for repos that tag a
     version but publish neither a GitHub release nor a CHANGELOG
     (prisma/orm 7.10.1)."""
-    raw, _ = run(
-        [
-            "gh", "api", f"repos/{owner_repo}/compare/{base}...{head}",
-            "--jq", "{total: .total_commits, subjects: [.commits[].commit.message | split(\"\\n\")[0]]}",
-        ],
-        timeout=30,
+    data, _ = gh_api(
+        f"repos/{owner_repo}/compare/{quote(base, safe='')}...{quote(head, safe='')}"
     )
-    if not raw:
+    if not isinstance(data, dict):
         return None
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    subjects = data.get("subjects") or []
+    subjects = [
+        (c.get("commit") or {}).get("message", "").split("\n")[0]
+        for c in data.get("commits") or []
+    ]
     return {
         "url": f"https://github.com/{owner_repo}/compare/{base}...{head}",
         "base": base,
         "head": head,
-        "total_commits": data.get("total", len(subjects)),
+        "total_commits": data.get("total_commits", len(subjects)),
         "subjects": subjects[-_COMPARE_LIMIT:],
         "breaking_blocks": [
             s for s in subjects
@@ -767,13 +920,10 @@ def _do_diff(
     monorepo = bool(directory)
 
     def _release_body(tag: str) -> str | None:
-        body, err = run(
-            ["gh", "release", "view", tag, "--repo", owner_repo, "--json", "body", "--jq", ".body"],
-            timeout=20,
-        )
-        if not body and err:
+        data, _ = gh_api(f"repos/{owner_repo}/releases/tags/{quote(tag, safe='')}")
+        if not isinstance(data, dict):
             return None
-        return body
+        return (data.get("body") or "").strip()
 
     def _append(tag: str, ver: tuple, body: str) -> None:
         result["releases"].append({
@@ -812,71 +962,64 @@ def _do_diff(
             result["lookup"] = "direct"
             return 0, result
 
-    raw, err = run(
-        [
-            "gh", "release", "list",
-            "--repo", owner_repo,
-            "--limit", "5000",
-            "--json", "tagName,publishedAt",
-        ],
-        timeout=90,
-    )
-    if not raw:
-        detail = f"gh stderr: {err[:200]}" if err else "is `gh` installed and authenticated?"
-        result["error"] = (
-            f"`gh release list` returned nothing for {owner_repo} ({detail})"
-        )
-        return 3, result
-
-    try:
-        tag_meta = json.loads(raw)
-    except json.JSONDecodeError as e:
-        result["error"] = f"couldn't parse gh output: {e}"
-        return 3, result
-
     runtime = registry == "runtime"
 
+    def _tag_version(tag: str) -> tuple | None:
+        if runtime:
+            return runtime_tag_version(library, tag)
+        if not tag_matches_library(tag, library):
+            return None
+        return parse_semver(tag)
+
     def _in_range(tag: str) -> tuple | None:
-        ver = runtime_tag_version(library, tag) if runtime else parse_semver(tag)
+        ver = _tag_version(tag)
         if not ver or not (from_v < ver <= to_v):
             return None
         if is_prerelease(ver) and not want_pre:
             return None
-        if not runtime and not tag_matches_library(tag, library):
-            return None
         return ver
+
+    def _past_range(page: list) -> bool:
+        # Releases come newest-first. Once a page holds tags for this
+        # library and every one is older than `from`, later pages are older
+        # still — stop paging (matters at 60 req/hr unauthenticated). A page
+        # with none of our tags (a busy monorepo) says nothing; keep going.
+        vers = [v for v in (_tag_version(r.get("tag_name") or "") for r in page) if v]
+        return bool(vers) and all(v <= from_v for v in vers)
+
+    tag_meta, err, capped = gh_api_pages(f"repos/{owner_repo}/releases", stop=_past_range)
+    if err:
+        result["error"] = f"couldn't list GitHub releases for {owner_repo}: {err}"
+        return 3, result
 
     # Range is (from, to] — exclusive of `from`. The from-version is what's
     # already installed; its own release notes describe the PREVIOUS upgrade
     # and would false-flag e.g. a 6.0.0 → 6.0.1 patch bump as breaking.
     matching: dict[str, tuple] = {}
     for t in tag_meta:
-        tag = t.get("tagName") or ""
+        tag = t.get("tag_name") or ""
         ver = _in_range(tag)
         if ver:
             matching[tag] = ver
 
-    # `gh release list` windows to the most recent 5000 releases. A busy
-    # repo blows past that in months (vercel/ai ships ~40 packages; next.js
-    # ships canaries daily), silently hiding older tags. Backfill via the
-    # refs API, prefix-filtered per major so the response stays small. Only
-    # tags that HAVE a release are kept — the body comes from the release.
-    if len(tag_meta) >= 4999:
-        released = {t.get("tagName") for t in tag_meta}
-        prefixes = {f"{library}@"}
+    # The page cap (5000 releases authenticated) can hide older tags on busy
+    # repos (vercel/ai ships ~40 packages; next.js ships canaries daily).
+    # Backfill via the refs API, prefix-filtered per major so the response
+    # stays small. Only tags that HAVE a release are kept — the body comes
+    # from the release. matching-refs ignores per_page and returns every
+    # match in one response, so it's a single call, not a paged one.
+    if capped:
+        released = {t.get("tag_name") for t in tag_meta}
+        prefixes = {f"{library}@"} if not runtime else set()
+        lead = RUNTIMES[library][1] if runtime else ""
         for major in range(from_v[0], to_v[0] + 1):
-            prefixes |= {f"v{major}.", f"{major}."}
+            prefixes |= {f"{lead}{major}."} if runtime else {f"v{major}.", f"{major}."}
         for prefix in sorted(prefixes):
-            refs, _ = run(
-                [
-                    "gh", "api", "--paginate",
-                    f"repos/{owner_repo}/git/matching-refs/tags/{prefix}",
-                    "--jq", ".[].ref",
-                ],
-                timeout=120,
+            refs, _ = gh_api(
+                f"repos/{owner_repo}/git/matching-refs/tags/{quote(prefix, safe='/@')}"
             )
-            for ref in refs.splitlines():
-                tag = ref.removeprefix("refs/tags/")
+            for ref in refs or []:
+                tag = (ref.get("ref") or "").removeprefix("refs/tags/")
                 if tag in matching or tag in released:
                     continue
                 ver = _in_range(tag)
@@ -1347,17 +1490,38 @@ def cmd_check_map(args: argparse.Namespace) -> int:
     return 0 if all_ok else 2
 
 
+def cmd_cache(args: argparse.Namespace) -> int:
+    if args.action == "path":
+        print(CACHE_DIR)
+        return 0
+    removed = 0
+    for f in CACHE_DIR.glob("*") if CACHE_DIR.is_dir() else []:
+        f.unlink(missing_ok=True)
+        removed += 1
+    print(f"fresh-docs: removed {removed} cached response{'s' if removed != 1 else ''} from {CACHE_DIR}")
+    return 0
+
+
 # ── argparse ──────────────────────────────────────────────────────
 
 
 def main() -> int:
+    global CACHE_TTL_S
     p = argparse.ArgumentParser(
         prog="fresh-docs",
         description="Pull authoritative, version-current library docs.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+    # Shared by every subcommand, so `fresh-docs llms ai --no-cache` works.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--no-cache",
+        action="store_true",
+        help=f"skip the {CACHE_TTL_S // 60}-minute response cache (also: FRESH_DOCS_CACHE_TTL=0)",
+    )
 
-    s_llms = sub.add_parser("llms", help="fetch llms.txt for a library (raw, no LLM summary)")
+    s_llms = sub.add_parser(
+        "llms", parents=[common], help="fetch llms.txt for a library (raw, no LLM summary)")
     s_llms.add_argument("library", help="e.g. 'ai', '@tanstack/react-query', 'uv'")
     s_llms.add_argument("--grep", help="extract sections matching this regex (case-insensitive)")
     s_llms.add_argument(
@@ -1369,12 +1533,13 @@ def main() -> int:
     )
     s_llms.set_defaults(func=cmd_llms)
 
-    s_page = sub.add_parser("page", help="fetch any docs page with a browser UA + strip HTML")
+    s_page = sub.add_parser(
+        "page", parents=[common], help="fetch any docs page with a browser UA + strip HTML")
     s_page.add_argument("url")
     s_page.set_defaults(func=cmd_page)
 
     s_diff = sub.add_parser(
-        "diff", help="release notes between two semver tags (breaking-change-aware)"
+        "diff", parents=[common], help="release notes between two semver tags (breaking-change-aware)"
     )
     s_diff.add_argument("library", help="package name (npm, PyPI, or Hex) or runtime (node, elixir, erlang, …)")
     s_diff.add_argument("from_version", metavar="from", help="e.g. 11.14.0")
@@ -1399,7 +1564,7 @@ def main() -> int:
     s_diff.set_defaults(func=cmd_diff)
 
     s_audit = sub.add_parser(
-        "audit",
+        "audit", parents=[common],
         help=(
             "diff the project's package.json against a prior commit "
             "and report dep changes by bump type"
@@ -1445,12 +1610,18 @@ def main() -> int:
     s_audit.set_defaults(func=cmd_audit)
 
     s_check = sub.add_parser(
-        "check-map",
+        "check-map", parents=[common],
         help="HEAD-check every URL in the built-in llms.txt map (exit 2 on dead entries)",
     )
     s_check.set_defaults(func=cmd_check_map)
 
+    s_cache = sub.add_parser("cache", parents=[common], help="show or clear the response cache")
+    s_cache.add_argument("action", choices=("path", "clear"))
+    s_cache.set_defaults(func=cmd_cache)
+
     args = p.parse_args()
+    if args.no_cache:
+        CACHE_TTL_S = 0
     return args.func(args)
 
 
