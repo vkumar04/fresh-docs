@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 import unittest
 
+os.environ["FRESH_DOCS_CACHE_TTL"] = "0"  # tests never read or write the real cache
+
 _PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fresh-docs")
 _loader = importlib.machinery.SourceFileLoader("fresh_docs", _PATH)
 _spec = importlib.util.spec_from_loader("fresh_docs", _loader)
@@ -277,58 +279,65 @@ class SliceChangelogTests(unittest.TestCase):
 
 
 class FakeGh:
-    """Stands in for `run` so _do_diff can be exercised without gh/network."""
+    """Stands in for `gh_api` so _do_diff can be exercised without gh/network.
+    `calls` records ("list" | "view" | "ref" | "compare", detail) tuples."""
 
     def __init__(self, releases=(), bodies=None, tags=(), compare=None):
         self.releases, self.bodies, self.tags, self.compare = list(releases), bodies or {}, set(tags), compare
         self.calls = []
 
-    def __call__(self, argv, timeout=15):
-        self.calls.append(argv)
-        if argv[:3] == ["gh", "release", "list"]:
-            return json.dumps([{"tagName": t} for t in self.releases]), ""
-        if argv[:3] == ["gh", "release", "view"]:
-            tag = argv[3]
-            return (self.bodies[tag], "") if tag in self.bodies else ("", "release not found")
-        if argv[:2] == ["gh", "api"] and "/git/ref/tags/" in argv[2]:
-            tag = argv[2].split("/git/ref/tags/", 1)[1]
-            return (f"refs/tags/{tag}", "") if tag in self.tags else ("", "Not Found")
-        if argv[:2] == ["gh", "api"] and "/compare/" in argv[2] and self.compare:
-            return json.dumps(self.compare), ""
-        return "", "unexpected"
+    def __call__(self, path):
+        from urllib.parse import unquote
+        if "/releases/tags/" in path:
+            tag = unquote(path.split("/releases/tags/", 1)[1])
+            self.calls.append(("view", tag))
+            return ({"body": self.bodies[tag]}, "") if tag in self.bodies else (None, "HTTP 404")
+        if "/releases?" in path:
+            page = int(path.rsplit("page=", 1)[1])
+            self.calls.append(("list", page))
+            chunk = self.releases[(page - 1) * 100:page * 100]
+            return [{"tag_name": t} for t in chunk], ""
+        if "/git/ref/tags/" in path:
+            tag = unquote(path.split("/git/ref/tags/", 1)[1])
+            self.calls.append(("ref", tag))
+            return ({"ref": f"refs/tags/{tag}"}, "") if tag in self.tags else (None, "HTTP 404")
+        if "/compare/" in path and self.compare:
+            self.calls.append(("compare", path))
+            return self.compare, ""
+        return None, "unexpected"
 
 
 class DoDiffTests(unittest.TestCase):
     def setUp(self):
-        self._real = (fd.run, fd.resolve_github_repo, fd.npm_published_versions, fd._fetch_raw)
+        self._real = (fd.gh_api, fd.resolve_github_repo, fd.npm_published_versions, fd._fetch_raw)
         fd.resolve_github_repo = lambda lib, eco="auto", ver=None: ("o/r", self.directory, "npm")
         fd.npm_published_versions = lambda lib: self.published
         fd._fetch_raw = lambda repo, ref, path: self.raw.get((ref, path))
         self.directory, self.published, self.raw = None, [], {}
 
     def tearDown(self):
-        fd.run, fd.resolve_github_repo, fd.npm_published_versions, fd._fetch_raw = self._real
+        fd.gh_api, fd.resolve_github_repo, fd.npm_published_versions, fd._fetch_raw = self._real
 
     def test_direct_lookup_skips_release_listing(self):
         self.published = ["16.4.0", "16.4.1", "16.4.2", "16.5.0-canary.1"]
-        gh = fd.run = FakeGh(bodies={"v16.4.1": "## Breaking\n- x", "v16.4.2": "fixes"})
+        gh = fd.gh_api = FakeGh(bodies={"v16.4.1": "## Breaking\n- x", "v16.4.2": "fixes"})
         code, r = fd._do_diff("next", "16.4.0", "16.4.2")
         self.assertEqual(code, 0)
         self.assertEqual(r["lookup"], "direct")
         self.assertEqual([x["tag"] for x in r["releases"]], ["v16.4.1", "v16.4.2"])
         self.assertEqual(len(r["releases"][0]["breaking_blocks"]), 1)
-        self.assertFalse(any(c[:3] == ["gh", "release", "list"] for c in gh.calls))
+        self.assertFalse(any(c[0] == "list" for c in gh.calls))
 
     def test_monorepo_tries_pkg_at_version_first(self):
         self.directory, self.published = "packages/ai", ["6.0.0", "6.0.1"]
-        gh = fd.run = FakeGh(bodies={"ai@6.0.1": "patch"})
+        gh = fd.gh_api = FakeGh(bodies={"ai@6.0.1": "patch"})
         _, r = fd._do_diff("ai", "6.0.0", "6.0.1")
         self.assertEqual(r["releases"][0]["tag"], "ai@6.0.1")
-        views = [c[3] for c in gh.calls if c[:3] == ["gh", "release", "view"]]
+        views = [c[1] for c in gh.calls if c[0] == "view"]
         self.assertEqual(views[0], "ai@6.0.1")
 
     def test_listing_excludes_prereleases_unless_asked(self):
-        fd.run = FakeGh(
+        fd.gh_api = FakeGh(
             releases=["7.10.0-dev.1", "7.10.0", "7.10.1", "7.9.0"],
             bodies={"7.10.0-dev.1": "dev", "7.10.0": "a", "7.10.1": "b"},
         )
@@ -340,7 +349,7 @@ class DoDiffTests(unittest.TestCase):
     def test_changelog_fallback_from_default_branch_when_no_tags(self):
         self.directory = "packages/react/radix-ui"
         self.raw = {("HEAD", "packages/react/radix-ui/CHANGELOG.md"): ("u", CHANGELOG)}
-        fd.run = FakeGh()
+        fd.gh_api = FakeGh()
         code, r = fd._do_diff("radix-ui", "1.7.0", "1.8.1")
         fb = r["changelog_fallback"]
         self.assertEqual(code, 0)
@@ -351,16 +360,19 @@ class DoDiffTests(unittest.TestCase):
 
     def test_default_branch_changelog_without_range_heading_is_rejected(self):
         self.raw = {("HEAD", "CHANGELOG.md"): ("u", "# Changelog\n## 0.1.0\n- ancient\n")}
-        fd.run = FakeGh()
+        fd.gh_api = FakeGh()
         code, r = fd._do_diff("x", "1.7.0", "1.8.1")
         self.assertEqual(code, 1)
         self.assertIsNone(r["changelog_fallback"])
         self.assertIn("no tag for 1.7.0, 1.8.1", r["error"])
 
     def test_commits_fallback_when_tags_but_no_notes(self):
-        fd.run = FakeGh(
+        fd.gh_api = FakeGh(
             tags={"7.10.0", "7.10.1"},
-            compare={"total": 2, "subjects": ["fix(client): a", "feat!: drop node 18"]},
+            compare={"total_commits": 2, "commits": [
+                {"commit": {"message": "fix(client): a"}},
+                {"commit": {"message": "feat!: drop node 18\n\nbody"}},
+            ]},
         )
         code, r = fd._do_diff("prisma", "7.10.0", "7.10.1")
         cf = r["commits_fallback"]
@@ -370,13 +382,13 @@ class DoDiffTests(unittest.TestCase):
 
     def test_swapped_range_is_normalized(self):
         self.published = ["1.0.0", "1.1.0"]
-        fd.run = FakeGh(bodies={"v1.1.0": "x"})
+        fd.gh_api = FakeGh(bodies={"v1.1.0": "x"})
         _, r = fd._do_diff("x", "1.1.0", "1.0.0")
         self.assertEqual((r["from"], r["to"]), ("1.0.0", "1.1.0"))
         self.assertEqual(len(r["releases"]), 1)
 
     def test_types_packages_short_circuit_without_network(self):
-        gh = fd.run = FakeGh()
+        gh = fd.gh_api = FakeGh()
         code, r = fd._do_diff("@types/node", "26.6.4", "26.6.5")
         self.assertEqual(code, 0)
         self.assertIn("DefinitelyTyped", r["no_notes"])
@@ -485,28 +497,100 @@ class RuntimeTests(unittest.TestCase):
             fd._npm_repository = real
 
     def test_diff_erlang_from_mise_versions(self):
-        real = (fd.run, fd.resolve_github_repo, fd.npm_published_versions)
+        real = (fd.gh_api, fd.resolve_github_repo, fd.npm_published_versions)
         fd.resolve_github_repo = lambda lib, eco="auto", ver=None: ("erlang/otp", None, "runtime")
         fd.npm_published_versions = lambda lib: self.fail("runtimes must not hit npm")
         tags = ["OTP-28.4", "OTP-28.5", "OTP-28.6", "OTP-29.0-rc1", "OTP-27.3.4.2"]
-        listing = json.dumps([{"tagName": t, "publishedAt": ""} for t in tags])
         bodies = {"OTP-28.5": "## Potential Incompatibilities\n- x", "OTP-28.6": "fixes"}
-
-        def fake_run(argv, timeout=15):
-            if argv[:3] == ["gh", "release", "list"]:
-                return listing, ""
-            if argv[:3] == ["gh", "release", "view"]:
-                return (bodies[argv[3]], "") if argv[3] in bodies else ("", "not found")
-            return "", "unexpected"
-
-        fd.run = fake_run
+        fd.gh_api = FakeGh(releases=tags, bodies=bodies)
         try:
             code, r = fd._do_diff("erlang", "28.4", "28.6")
         finally:
-            fd.run, fd.resolve_github_repo, fd.npm_published_versions = real
+            fd.gh_api, fd.resolve_github_repo, fd.npm_published_versions = real
         self.assertEqual(code, 0)
         self.assertEqual((r["from"], r["to"]), ("28.4.0", "28.6.0"))
         self.assertEqual([x["tag"] for x in r["releases"]], ["OTP-28.5", "OTP-28.6"])
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self._real = (fd.CACHE_TTL_S, fd.CACHE_DIR)
+        self._tmp = tempfile.TemporaryDirectory()
+        fd.CACHE_DIR = fd.Path(self._tmp.name) / "fresh-docs"
+        fd.CACHE_TTL_S = 900
+
+    def tearDown(self):
+        fd.CACHE_TTL_S, fd.CACHE_DIR = self._real
+        self._tmp.cleanup()
+
+    def test_roundtrip_and_expiry(self):
+        fd.cache_put("k", "v")
+        self.assertEqual(fd.cache_get("k"), "v")
+        path = fd._cache_file("k")
+        old = path.stat().st_mtime - 901
+        os.utime(path, (old, old))
+        self.assertIsNone(fd.cache_get("k"))
+
+    def test_disabled_when_ttl_zero(self):
+        fd.CACHE_TTL_S = 0
+        fd.cache_put("k", "v")
+        self.assertIsNone(fd.cache_get("k"))
+        self.assertFalse(fd.CACHE_DIR.exists())
+
+
+class GhApiTests(unittest.TestCase):
+    def setUp(self):
+        self._real = (fd._gh_backend, fd._gh_cli_api, fd._http_api, fd.gh_api)
+        fd._gh_backend = None
+
+    def tearDown(self):
+        fd._gh_backend, fd._gh_cli_api, fd._http_api, fd.gh_api = self._real
+
+    def test_dead_gh_token_falls_back_to_http(self):
+        http_calls = []
+        fd._gh_cli_api = lambda path: (None, "HTTP 401: Bad credentials (https://api.github.com/)")
+        fd._http_api = lambda path: (http_calls.append(path), ({"ok": 1}, ""))[1]
+        self.assertEqual(fd.gh_api("repos/o/r"), ({"ok": 1}, ""))
+        self.assertEqual(fd._gh_backend, "http")
+        fd.gh_api("repos/o/r2")  # sticky: gh is not retried
+        self.assertEqual(http_calls, ["repos/o/r", "repos/o/r2"])
+
+    def test_404_from_working_gh_does_not_switch_backend(self):
+        fd._gh_cli_api = lambda path: (None, "gh: Not Found (HTTP 404)")
+        fd._http_api = lambda path: self.fail("must not fall back on a real 404")
+        self.assertEqual(fd.gh_api("repos/o/r/releases/tags/nope")[0], None)
+        self.assertEqual(fd._gh_backend, "gh")
+
+    def test_paging_stops_on_short_page_and_caps_unauthenticated(self):
+        fd._gh_backend = "http"
+        env = os.environ.pop("GH_TOKEN", None), os.environ.pop("GITHUB_TOKEN", None)
+        try:
+            fd.gh_api = lambda path: ([{}] * 100, "")
+            items, err, capped = fd.gh_api_pages("repos/o/r/releases")
+            self.assertEqual((len(items), err, capped), (500, "", True))
+            fd.gh_api = lambda path: ([{}] * (100 if path.endswith("page=1") else 7), "")
+            items, _, capped = fd.gh_api_pages("repos/o/r/releases")
+            self.assertEqual((len(items), capped), (107, False))
+        finally:
+            for k, v in zip(("GH_TOKEN", "GITHUB_TOKEN"), env):
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_listing_stops_paging_once_past_the_range(self):
+        real = (fd.resolve_github_repo, fd.npm_published_versions)
+        fd.resolve_github_repo = lambda lib, eco="auto", ver=None: ("o/r", None, "pypi")
+        fd.npm_published_versions = lambda lib: []
+        newest_first = [f"v2.{i}.0" for i in range(199, -1, -1)] + [f"v1.{i}.0" for i in range(99, -1, -1)]
+        gh = fd.gh_api = FakeGh(releases=newest_first, bodies={"v2.199.0": "x"})
+        fd._gh_backend = "gh"
+        try:
+            code, _ = fd._do_diff("x", "2.150.0", "2.199.0")
+        finally:
+            fd.resolve_github_repo, fd.npm_published_versions = real
+        self.assertEqual(code, 0)
+        # page 1 still overlaps the range; page 2 is entirely <= from → stop.
+        # Page 3 (the v1.x releases) is never fetched.
+        self.assertEqual([c for c in gh.calls if c[0] == "list"], [("list", 1), ("list", 2)])
 
 
 if __name__ == "__main__":
