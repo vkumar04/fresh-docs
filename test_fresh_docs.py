@@ -624,5 +624,56 @@ class BreakingHintTests(unittest.TestCase):
         self.assertIn("foo/1", blocks[0])
 
 
+class InstalledVersionTests(unittest.TestCase):
+    FILES = {
+        "bun.lock": '{\n  "packages": {\n    "zod": ["zod@3.23.8", "", {}, "sha512-x"],\n'
+                    '    "@types/node": ["@types/node@24.1.0", "", {}, "sha512-y"],\n  }\n}\n',
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+                          "      react:\n        specifier: ^19.0.0\n        version: 19.2.1\n"
+                          "      '@tanstack/react-query':\n        specifier: ^5\n        version: 5.90.2(react@19.2.1)\n",
+        "yarn.lock": '"lodash@^4.17.0":\n  version "4.17.21"\n  resolved "https://x"\n',
+        "mix.lock": '%{\n  "ecto": {:hex, :ecto, "3.13.2", "abc", [:mix], [], "hexpm", "def"},\n}\n',
+        "uv.lock": 'version = 1\n\n[[package]]\nname = "Pydantic_Core"\nversion = "2.41.0"\nsource = {}\n',
+        "package.json": '{"dependencies": {"left-pad": "^1.3.0", "next": "latest"}}',
+    }
+
+    def setUp(self):
+        self._cwd, self._tmp = os.getcwd(), tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        for name, body in self.FILES.items():
+            with open(name, "w") as f:
+                f.write(body)
+        self._real_mise = fd._from_mise
+        fd._from_mise = lambda lib: None
+
+    def tearDown(self):
+        fd._from_mise = self._real_mise
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def test_each_lockfile_format(self):
+        iv = fd.installed_version
+        self.assertEqual(iv("zod"), ("3.23.8", "bun.lock", "npm"))
+        self.assertEqual(iv("@types/node"), ("24.1.0", "bun.lock", "npm"))
+        self.assertEqual(iv("react"), ("19.2.1", "pnpm-lock.yaml", "npm"))
+        self.assertEqual(iv("@tanstack/react-query"), ("5.90.2", "pnpm-lock.yaml", "npm"))
+        self.assertEqual(iv("lodash"), ("4.17.21", "yarn.lock", "npm"))
+        self.assertEqual(iv("ecto"), ("3.13.2", "mix.lock", "hex"))
+        self.assertEqual(iv("pydantic-core"), ("2.41.0", "uv.lock", "pypi"))  # PEP 503 names
+        self.assertEqual(iv("left-pad"), ("1.3.0", "package.json (declared range)", "npm"))
+        self.assertIsNone(iv("next"))  # "latest" isn't a version
+        self.assertIsNone(iv("nope"))
+
+    def test_node_modules_beats_lockfiles(self):
+        os.makedirs("node_modules/zod")
+        with open("node_modules/zod/package.json", "w") as f:
+            f.write('{"version": "3.24.0"}')
+        self.assertEqual(fd.installed_version("zod"), ("3.24.0", "node_modules/zod", "npm"))
+
+    def test_mise_wins_for_runtimes(self):
+        fd._from_mise = lambda lib: "26.13.0" if lib == "node" else None
+        self.assertEqual(fd.installed_version("node"), ("26.13.0", "mise current", "runtime"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
