@@ -23,6 +23,7 @@ Subcommands:
   page <url>                       browser-UA HTTP GET + HTML strip
   wiki arch|nixos <page>           raw Arch Wiki / NixOS Wiki page (or --search)
   hypr [page] [--version X|git]    Hyprland wiki, snapshot matching installed Hyprland
+  man <page> [--section N]         man page text from man.archlinux.org
   diff <library> [from] [to]       GH release notes between two semver tags
                                    (omitted versions: installed → latest)
   version <library>                installed version (mise, node_modules, lockfiles)
@@ -109,6 +110,19 @@ LIBRARIES: list[tuple[tuple[str, ...], str, str | None, str]] = [
     (("phoenix",), "https://hexdocs.pm/phoenix", None,
      "200-status HTML fallback, no real llms.txt — `fresh-docs page https://hexdocs.pm/phoenix/<page>.html`"),
     (("oban",), "https://hexdocs.pm/oban", None, "200-status HTML fallback — `fresh-docs page` a specific page"),
+    # Linux desktop / rice. None publish llms.txt; the notes name the best source.
+    (("hyprland", "hyprlock", "hypridle", "hyprpaper"), "https://wiki.hypr.land", None,
+     "`fresh-docs hypr <page>` — wiki snapshot matching the installed Hyprland"),
+    (("waybar",), "https://github.com/Alexays/Waybar/wiki", None,
+     "`fresh-docs man waybar` / `fresh-docs man waybar-<module>` (config is in man pages)"),
+    (("kitty",), "https://sw.kovidgoyal.net/kitty/conf/", None, "`fresh-docs page` the conf reference"),
+    (("ghostty",), "https://ghostty.org/docs/config/reference", None, "`fresh-docs page` the config reference"),
+    (("swaync", "mako", "wlogout", "rofi"), "https://man.archlinux.org", None,
+     "config lives in man pages: `fresh-docs man mako --section 5`"),
+    (("nixos",), "https://search.nixos.org/options", None,
+     "`fresh-docs wiki nixos <page>`; search.nixos.org/llms.txt is an HTML fallback page"),
+    (("home-manager",), "https://nix-community.github.io/home-manager/options.xhtml", None,
+     "one large options page — `fresh-docs page <url> | grep`"),
 ]
 
 LLMS_URL_MAP: dict[str, str] = {
@@ -699,6 +713,29 @@ def cmd_hypr(args: argparse.Namespace) -> int:
         return 2
     m = _MAIN_RE.search(html_doc)
     return _print_grepped(html_to_text(m.group(1) if m else html_doc), args.grep, url)
+
+
+# ── man subcommand ────────────────────────────────────────────────
+# man.archlinux.org serves every page in Arch's repos as plain text at
+# /man/<page>[.<section>].txt — tracking current Arch package versions.
+
+
+def cmd_man(args: argparse.Namespace) -> int:
+    name = f"{args.page}.{args.section}" if args.section else args.page
+    url = f"https://man.archlinux.org/man/{quote(name)}.txt"
+    try:
+        text = http_get(url)
+    except HTTPError as e:
+        hint = "" if args.section else " (some pages need --section, e.g. 5 for config files)"
+        print(f"fresh-docs: HTTP {e.code} for man page '{name}'{hint}", file=sys.stderr)
+        return 1 if e.code == 404 else 2
+    except OSError as e:
+        print(f"fresh-docs: network error fetching {url}: {e}", file=sys.stderr)
+        return 2
+    if _looks_like_html(text):
+        print(f"fresh-docs: {url} returned HTML, not a man page", file=sys.stderr)
+        return 2
+    return _print_grepped(text, args.grep, url)
 
 
 # ── page subcommand ────────────────────────────────────────────────
@@ -2431,6 +2468,14 @@ def main() -> int:
     )
     s_hypr.add_argument("--list", action="store_true", help="list every page path in the snapshot")
     s_hypr.set_defaults(func=cmd_hypr)
+
+    s_man = sub.add_parser(
+        "man", parents=[common], help="a man page as plain text, from man.archlinux.org",
+    )
+    s_man.add_argument("page", help="e.g. mako, waybar-clock, hyprctl")
+    s_man.add_argument("--section", help="man section, e.g. 5 for config file formats")
+    s_man.add_argument("--grep", help="extract sections matching this regex (case-insensitive)")
+    s_man.set_defaults(func=cmd_man)
 
     s_page = sub.add_parser(
         "page", parents=[common], help="fetch any docs page with a browser UA + strip HTML")

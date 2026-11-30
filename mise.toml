@@ -37,6 +37,6 @@ depends = ["lint", "test"]
 description = "Manual install (no plugin): CLI → ~/.local/bin, skill → ~/.claude/skills/fresh-docs"
 run = [
   "install -m 755 bin/fresh-docs ~/.local/bin/fresh-docs",
-  "rm -rf ~/.claude/skills/fresh-docs && mkdir -p ~/.claude/skills",
-  "cp -R skills/fresh-docs ~/.claude/skills/fresh-docs",
+  "rm -rf ~/.claude/skills/fresh-docs ~/.claude/skills/linux-rice && mkdir -p ~/.claude/skills",
+  "cp -R skills/fresh-docs skills/linux-rice ~/.claude/skills/",
 ]

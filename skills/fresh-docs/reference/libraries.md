@@ -33,3 +33,10 @@ Skip the registry round-trip for these — go straight to the URL. Anything not 
 | `phoenix_live_view` | https://hexdocs.pm/phoenix_live_view | ✅ https://hexdocs.pm/phoenix_live_view/llms.txt |  |
 | `phoenix` | https://hexdocs.pm/phoenix | ❌ none | 200-status HTML fallback, no real llms.txt — `fresh-docs page https://hexdocs.pm/phoenix/<page>.html` |
 | `oban` | https://hexdocs.pm/oban | ❌ none | 200-status HTML fallback — `fresh-docs page` a specific page |
+| `hyprland`, `hyprlock`, `hypridle`, `hyprpaper` | https://wiki.hypr.land | ❌ none | `fresh-docs hypr <page>` — wiki snapshot matching the installed Hyprland |
+| `waybar` | https://github.com/Alexays/Waybar/wiki | ❌ none | `fresh-docs man waybar` / `fresh-docs man waybar-<module>` (config is in man pages) |
+| `kitty` | https://sw.kovidgoyal.net/kitty/conf/ | ❌ none | `fresh-docs page` the conf reference |
+| `ghostty` | https://ghostty.org/docs/config/reference | ❌ none | `fresh-docs page` the config reference |
+| `swaync`, `mako`, `wlogout`, `rofi` | https://man.archlinux.org | ❌ none | config lives in man pages: `fresh-docs man mako --section 5` |
+| `nixos` | https://search.nixos.org/options | ❌ none | `fresh-docs wiki nixos <page>`; search.nixos.org/llms.txt is an HTML fallback page |
+| `home-manager` | https://nix-community.github.io/home-manager/options.xhtml | ❌ none | one large options page — `fresh-docs page <url> | grep` |

@@ -52,4 +52,15 @@ fresh-docs audit --since v1.2.0 --json # any git ref; structured output
 fresh-docs audit --manifest mise.toml  # just one manifest
 ```
 
+### System upgrades (Arch, NixOS)
+
+```bash
+fresh-docs audit --pacman [--since 2026-11-01]   # last pacman -Syu from /var/log/pacman.log, or since a date
+fresh-docs audit --nixos [--since <generation>]  # previous vs current NixOS system generation
+```
+
+- `--pacman` reads `upgraded`/`downgraded` lines and strips epoch, pkgrel and `-git` suffixes (`1:0.57.2.r12.gabc-1` → `0.57.2`). The default window is the last transaction that upgraded anything. Set `FRESH_DOCS_PACMAN_LOG` to read a different log.
+- `--nixos` runs `nix store diff-closures` between `/nix/var/nix/profiles/system-<N>-link` generations. That's exactly what the last `nixos-rebuild switch [--upgrade]` changed. It works with channel-based `configuration.nix`; no flake needed. nixpkgs attribute names map to tools (`swaynotificationcenter` → `swaync`).
+- Only tools with a known repo (the runtime/tool list: runtimes, Hyprland ecosystem, waybar, kitty, ghostty, swaync, mako, rofi, swww, wlogout) get diffed. Other upgraded packages are counted under `other_upgrades`, not reported as unchecked.
+
 **Exit codes with `--flag-breaking-only`:** `1` if any bump has a breaking block, `2` if none did but some deps couldn't be checked, `0` if all clear. Deps whose notes couldn't be fetched, and mise tools with no known source (`cargo:`, plain `jq`), are listed under **Couldn't check**; they never count as clear. Non-exact versions (`lts`, `26`, `latest`) are listed but not diffed.

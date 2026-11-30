@@ -1,6 +1,6 @@
 # fresh-docs
 
-A Claude Code plugin (skill + single-file Python CLI) for pulling **authoritative, version-current library documentation** without depending on any single docs source.
+A Claude Code plugin (two skills + a single-file Python CLI) for pulling **authoritative, version-current documentation** without depending on any single docs source: libraries and runtimes (`fresh-docs` skill), and Linux desktop configuration on Arch / NixOS with Hyprland (`linux-rice` skill).
 
 ## Why
 
@@ -14,7 +14,7 @@ The default docs-search tools each have failure modes:
 
 Most modern libraries publish `llms.txt` — a single curated text file specifically designed for LLM consumption. When it exists, it's the gold path. `fresh-docs` routes there first, then falls back to GitHub Releases (with proper semver), CHANGELOG/MIGRATING at the version tag, an official docs page (with a real UA), or the npm README.
 
-Works across **npm, PyPI, Hex**, and **mise-managed runtimes** (node, elixir, erlang, python, bun, deno, go, rust, uv, ruff, gh).
+Works across **npm, PyPI, Hex**, **mise-managed runtimes** (node, elixir, erlang, python, bun, deno, go, rust, uv, ruff, gh), and **Linux desktop tools** (Hyprland and its ecosystem, waybar, kitty, ghostty, swaync, mako, rofi, swww, wlogout).
 
 ## Install
 
@@ -34,7 +34,7 @@ or in two steps (older Claude Code): `/plugin marketplace add vkumar04/fresh-doc
 git clone https://github.com/vkumar04/fresh-docs && cd fresh-docs
 mise run install        # or by hand:
 #   install -m 755 bin/fresh-docs ~/.local/bin/fresh-docs
-#   cp -R skills/fresh-docs ~/.claude/skills/fresh-docs
+#   cp -R skills/fresh-docs skills/linux-rice ~/.claude/skills/
 ```
 
 Just the CLI: `curl -fsSL https://raw.githubusercontent.com/vkumar04/fresh-docs/main/bin/fresh-docs -o ~/.local/bin/fresh-docs && chmod +x ~/.local/bin/fresh-docs`. (It moved from the repo root to `bin/` in 1.0.)
@@ -64,6 +64,13 @@ fresh-docs audit [--since <ref>] [--include-patch] [--packages a,b] [--manifest 
 fresh-docs audit --flag-breaking-only   # exit 1 if any bump has a breaking block → CI gate
                                         # exit 2 if none did but some deps couldn't be checked
 
+# Linux desktop
+fresh-docs hypr <page> [--grep …] [--version X|git] [--list]  # Hyprland wiki snapshot matching installed Hyprland
+fresh-docs wiki arch|nixos <page or words> [--grep …] [--search]  # raw Arch / NixOS wiki pages
+fresh-docs man <page> [--section N] [--grep …]              # man pages from man.archlinux.org
+fresh-docs audit --pacman [--since <date>]                  # what the last pacman -Syu changed
+fresh-docs audit --nixos [--since <generation>]             # previous vs current NixOS generation
+
 fresh-docs map [--markdown]             # the built-in library → docs map
 fresh-docs check-map                    # live-verify every llms.txt URL (exit 2 on dead entries)
 fresh-docs cache path|clear             # the 15-minute response cache
@@ -85,7 +92,22 @@ fresh-docs diff ecto 3.12.0 3.13.0 --ecosystem hex            # Elixir; name als
 fresh-docs diff elixir 1.20.2-otp-28 1.20.5-otp-29            # after `mise upgrade` — mise version strings OK
 fresh-docs diff hyprwm/Hyprland 0.56.0 0.57.2 --ecosystem github   # any GitHub repo
 fresh-docs audit --flag-breaking-only                          # post-`ncu -u` CI gate
+fresh-docs hypr binds                                          # Hyprland binds for the installed version
+fresh-docs hypr window-rules --version 0.50.0                  # an older snapshot's syntax
+fresh-docs wiki arch Hyprland --grep portal                    # Arch Wiki, raw wikitext
+fresh-docs wiki nixos hyprland --grep programs.hyprland        # NixOS Wiki
+fresh-docs man waybar-clock --grep format-alt                  # Waybar module options
+fresh-docs audit --nixos --fetch-diffs                         # after nixos-rebuild switch --upgrade
 ```
+
+## Linux ricing (`linux-rice` skill)
+
+Desktop config syntax changes between releases: Hyprland 0.57 moved to a Lua config, while 0.50's wiki documents `windowrule=RULE,PARAMETERS`. The `linux-rice` skill finds the installed version (`pacman -Q`, `hyprctl version`, or the tool's `--version`, which also covers NixOS / Home Manager), then reads the docs for that version:
+
+- **Hyprland**: `wiki.hypr.land` publishes a frozen snapshot per minor release. `fresh-docs hypr` picks X.Y.0 for an installed X.Y.z, and uses latest git when the release is newer than every snapshot.
+- **Arch Wiki / NixOS Wiki**: raw wikitext via MediaWiki `?action=raw`, found by title, title prefix or full-text search; redirects are followed.
+- **Man pages** (`man.archlinux.org`, plain text): Waybar modules, mako, swaync, rofi and others document their config only here.
+- **Upgrade audits**: `audit --pacman` reads `/var/log/pacman.log`; `audit --nixos` diffs system generations with `nix store diff-closures`. It works with a plain `configuration.nix`; no flakes needed.
 
 **GitHub access**: `gh api` when gh is logged in; otherwise plain HTTPS to api.github.com, using `GH_TOKEN`/`GITHUB_TOKEN` if set, else unauthenticated (60 requests/hr — enough for a few diffs; release paging stops as soon as it's past the range to stay inside it).
 
@@ -99,7 +121,7 @@ fresh-docs audit --flag-breaking-only                          # post-`ncu -u` C
 4. npm view <lib> readme              ← bare minimum, but version-pinned
 ```
 
-`skills/fresh-docs/SKILL.md` holds the routing; detail lives in `reference/` and loads only when needed: the library table ([libraries.md](skills/fresh-docs/reference/libraries.md)), diff/audit internals ([diff-and-audit.md](skills/fresh-docs/reference/diff-and-audit.md)), and failure handling ([troubleshooting.md](skills/fresh-docs/reference/troubleshooting.md)).
+`skills/linux-rice/SKILL.md` routes desktop-config questions to `hypr` / `wiki` / `man` / `audit --pacman|--nixos`. `skills/fresh-docs/SKILL.md` holds the library routing; detail lives in `reference/` and loads only when needed: the library table ([libraries.md](skills/fresh-docs/reference/libraries.md)), diff/audit internals ([diff-and-audit.md](skills/fresh-docs/reference/diff-and-audit.md)), and failure handling ([troubleshooting.md](skills/fresh-docs/reference/troubleshooting.md)).
 
 ## Extending the library map
 
