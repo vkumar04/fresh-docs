@@ -951,5 +951,30 @@ class WikiTests(unittest.TestCase):
         self.assertIn("hyprland pkg", buf.getvalue())
 
 
+class ManTests(unittest.TestCase):
+    def test_section_url_and_404_hint(self):
+        seen = []
+
+        def fake_get(url):
+            seen.append(url)
+            if url.endswith("mako.5.txt"):
+                return "mako(5)\n  default-timeout=0\n"
+            raise fd.HTTPError(url, 404, "nf", {}, None)
+
+        real = fd.http_get
+        fd.http_get = fake_get
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = fd.cmd_man(argparse.Namespace(page="mako", section="5", grep="timeout"))
+            with contextlib.redirect_stderr(err):
+                missing = fd.cmd_man(argparse.Namespace(page="nope", section=None, grep=None))
+        finally:
+            fd.http_get = real
+        self.assertEqual((ok, missing), (0, 1))
+        self.assertEqual(seen[0], "https://man.archlinux.org/man/mako.5.txt")
+        self.assertIn("--section", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,10 +1,24 @@
 {
   "name": "fresh-docs",
-  "version": "1.0.0",
-  "description": "Authoritative, version-current library docs: llms.txt, GitHub release notes and CHANGELOGs at the installed version, plus breaking-change audits for npm, PyPI, Hex and mise-managed runtimes.",
-  "author": { "name": "Vick Kumar" },
+  "version": "1.1.0",
+  "description": "Authoritative, version-current docs: llms.txt, GitHub release notes and CHANGELOGs at the installed version, breaking-change audits for npm, PyPI, Hex and mise runtimes — plus Linux desktop ricing (Hyprland wiki snapshots by installed version, Arch/NixOS wikis, man pages, pacman and NixOS upgrade audits).",
+  "author": {
+    "name": "Vick Kumar"
+  },
   "homepage": "https://github.com/vkumar04/fresh-docs",
   "repository": "https://github.com/vkumar04/fresh-docs",
   "license": "MIT",
-  "keywords": ["docs", "llms.txt", "changelog", "release-notes", "dependencies", "mise"]
+  "keywords": [
+    "docs",
+    "llms.txt",
+    "changelog",
+    "release-notes",
+    "dependencies",
+    "mise",
+    "hyprland",
+    "arch",
+    "nixos",
+    "wayland",
+    "ricing"
+  ]
 }
