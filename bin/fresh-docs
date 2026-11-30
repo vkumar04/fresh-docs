@@ -26,6 +26,7 @@ Subcommands:
   version <library>                installed version (mise, node_modules, lockfiles)
   audit [--since <ref>]            dependency bump report since a commit
                                    (package.json, mix.lock, uv.lock, mise)
+  map [--markdown]                 the built-in library → docs map
   check-map                        HEAD-check every URL in LLMS_URL_MAP
   cache path|clear                 where the response cache lives / empty it
 
@@ -60,42 +61,61 @@ UA = "Mozilla/5.0 (compatible; fresh-docs/1.0)"
 # 2026-11-30). Override with FRESH_DOCS_TIMEOUT=<seconds>.
 TIMEOUT_S = int(os.environ.get("FRESH_DOCS_TIMEOUT", "60"))
 
-# Verified 2026-11-30 via `fresh-docs check-map`. Patch entries that flip to 404.
-# Mapped by both npm-package name AND tool name where they differ — so
-# `fresh-docs llms uv` and `fresh-docs llms @tanstack/react-query` both work.
-LLMS_URL_MAP: dict[str, str] = {
+# The single source of truth for known libraries. SKILL.md's reference
+# table (skills/fresh-docs/reference/libraries.md) is GENERATED from this
+# by `fresh-docs map --markdown` — edit here, then `mise run gen-docs`; a
+# test fails if the two drift. Re-verify with `fresh-docs check-map`.
+# Fields: names (npm/PyPI/Hex name AND tool name where they differ, so both
+# `fresh-docs llms uv` and `fresh-docs llms @tanstack/react-query` work),
+# docs root, llms.txt URL (None = none published), note.
+# Last verified 2026-11-30.
+LIBRARIES: list[tuple[tuple[str, ...], str, str | None, str]] = [
     # JS/TS ecosystem
-    "ai": "https://ai-sdk.dev/llms.txt",
-    "@ai-sdk/react": "https://ai-sdk.dev/llms.txt",
-    "@ai-sdk/anthropic": "https://ai-sdk.dev/llms.txt",
-    "next": "https://nextjs.org/docs/llms.txt",
-    "react": "https://react.dev/llms.txt",
-    "@tanstack/react-query": "https://tanstack.com/llms.txt",
-    "@tanstack/react-table": "https://tanstack.com/llms.txt",
-    "prisma": "https://prisma.io/llms.txt",
-    "@prisma/client": "https://prisma.io/llms.txt",
-    "better-auth": "https://better-auth.com/llms.txt",
-    "zod": "https://zod.dev/llms.txt",
-    "shadcn": "https://ui.shadcn.com/llms.txt",
-    "shadcn-ui": "https://ui.shadcn.com/llms.txt",
-    "vercel": "https://vercel.com/docs/llms.txt",
-    "vitest": "https://vitest.dev/llms.txt",
-    "stripe": "https://docs.stripe.com/llms.txt",
-    "resend": "https://resend.com/llms.txt",
-    # Python ecosystem (so `uv view` style lookups can't poison this)
-    "uv": "https://docs.astral.sh/uv/llms.txt",
-    "ruff": "https://docs.astral.sh/ruff/llms.txt",
-    # Elixir ecosystem — recent ExDoc emits llms.txt on HexDocs, so most
-    # packages get one for free (usually index-format: drill in with
-    # --subpage). Content-verified 2026-07-08: hexdocs.pm serves an HTML
-    # fallback page with a 200 for missing files, so a status check alone
-    # lies. phoenix and oban have NO real llms.txt as of 2026-07-08 — use
-    # `fresh-docs page https://hexdocs.pm/<pkg>/<page>.html` for those.
-    "elixir": "https://hexdocs.pm/elixir/llms.txt",
-    "ecto": "https://hexdocs.pm/ecto/llms.txt",
-    "ash": "https://hexdocs.pm/ash/llms.txt",
-    "phoenix_live_view": "https://hexdocs.pm/phoenix_live_view/llms.txt",
+    (("ai", "@ai-sdk/react", "@ai-sdk/anthropic"), "https://ai-sdk.dev/docs",
+     "https://ai-sdk.dev/llms.txt", "Vercel AI SDK; one llms.txt covers core, UI and providers (5.7MB, slow to start)"),
+    (("next",), "https://nextjs.org/docs", "https://nextjs.org/docs/llms.txt", ""),
+    (("react",), "https://react.dev", "https://react.dev/llms.txt", ""),
+    (("@tanstack/react-query", "@tanstack/react-table"), "https://tanstack.com",
+     "https://tanstack.com/llms.txt", "covers every TanStack library"),
+    (("react-hook-form", "@hookform/resolvers"), "https://react-hook-form.com/docs", None,
+     "403s WebFetch — use `fresh-docs page <url>`"),
+    (("motion",), "https://motion.dev/docs", None, "Framer Motion v12+; `fresh-docs page motion.dev/docs/<feature>`"),
+    (("prisma", "@prisma/client"), "https://prisma.io/docs", "https://prisma.io/llms.txt", ""),
+    (("better-auth",), "https://better-auth.com/docs", "https://better-auth.com/llms.txt", ""),
+    (("zod",), "https://zod.dev", "https://zod.dev/llms.txt", ""),
+    (("shadcn", "shadcn-ui"), "https://ui.shadcn.com", "https://ui.shadcn.com/llms.txt", ""),
+    (("tailwindcss",), "https://tailwindcss.com/docs", None, "fetch the specific docs page"),
+    (("vercel",), "https://vercel.com/docs", "https://vercel.com/docs/llms.txt", "the platform, not a package"),
+    (("vitest",), "https://vitest.dev/guide", "https://vitest.dev/llms.txt", ""),
+    (("stripe",), "https://docs.stripe.com", "https://docs.stripe.com/llms.txt", "very large — always use --grep"),
+    (("resend",), "https://resend.com/docs", "https://resend.com/llms.txt", ""),
+    (("playwright", "@playwright/test"), "https://playwright.dev/docs/intro", None, "fetch a specific page"),
+    (("radix-ui",), "https://radix-ui.com/docs", None, "per-component pages; notes only in CHANGELOG on main"),
+    (("recharts",), "https://recharts.org", None, "API pages per chart type"),
+    (("lucide-react",), "https://lucide.dev/icons", None, "icon catalog only"),
+    # Python ecosystem (mapped so a same-named npm package can't poison it)
+    (("uv",), "https://docs.astral.sh/uv", "https://docs.astral.sh/uv/llms.txt", "index format — use --subpage"),
+    (("ruff",), "https://docs.astral.sh/ruff", "https://docs.astral.sh/ruff/llms.txt", "index format — use --subpage"),
+    # Elixir — recent ExDoc emits llms.txt on HexDocs for free (index
+    # format). hexdocs.pm serves a 200 HTML page for MISSING files, so
+    # these were content-checked, not just status-checked.
+    (("elixir",), "https://hexdocs.pm/elixir", "https://hexdocs.pm/elixir/llms.txt", "index format — use --subpage"),
+    (("ecto",), "https://hexdocs.pm/ecto", "https://hexdocs.pm/ecto/llms.txt", ""),
+    (("ash",), "https://hexdocs.pm/ash", "https://hexdocs.pm/ash/llms.txt", ""),
+    (("phoenix_live_view",), "https://hexdocs.pm/phoenix_live_view",
+     "https://hexdocs.pm/phoenix_live_view/llms.txt", ""),
+    (("phoenix",), "https://hexdocs.pm/phoenix", None,
+     "200-status HTML fallback, no real llms.txt — `fresh-docs page https://hexdocs.pm/phoenix/<page>.html`"),
+    (("oban",), "https://hexdocs.pm/oban", None, "200-status HTML fallback — `fresh-docs page` a specific page"),
+]
+
+LLMS_URL_MAP: dict[str, str] = {
+    name: llms for names, _, llms, _ in LIBRARIES if llms for name in names
 }
+DOCS_ONLY: dict[str, tuple[str, str]] = {
+    name: (docs, note) for names, docs, llms, note in LIBRARIES if not llms for name in names
+}
+
 
 # When llms.txt is the "index" format (a list of `[title](url.md)` links
 # pointing at clean-markdown subpages), pass --subpage <regex> to drill in.
@@ -389,6 +409,14 @@ def _autodiscover_llms_url(library: str) -> str | None:
 
 
 def cmd_llms(args: argparse.Namespace) -> int:
+    if args.library in DOCS_ONLY:
+        docs, note = DOCS_ONLY[args.library]
+        print(
+            f"fresh-docs: '{args.library}' publishes no llms.txt ({note}). "
+            f"Try `fresh-docs page {docs}` or a more specific page under it.",
+            file=sys.stderr,
+        )
+        return 1
     url = LLMS_URL_MAP.get(args.library) or _autodiscover_llms_url(args.library)
     if not url:
         print(
@@ -1860,6 +1888,41 @@ def cmd_cache(args: argparse.Namespace) -> int:
     return 0
 
 
+def libraries_markdown() -> str:
+    """The SKILL.md reference table, generated from LIBRARIES."""
+    lines = [
+        "# Known libraries",
+        "",
+        (
+            "<!-- GENERATED by `fresh-docs map --markdown` (mise run gen-docs). "
+            "Edit LIBRARIES in bin/fresh-docs, not this file. -->"
+        ),
+        "",
+        (
+            "Skip the registry round-trip for these — go straight to the URL. "
+            "Anything not listed: `fresh-docs llms <lib>` auto-discovers across "
+            "npm → PyPI → hex.pm and checks each candidate is a real llms.txt."
+        ),
+        "",
+        "| Library | Docs root | llms.txt | Notes |",
+        "|---|---|---|---|",
+    ]
+    for names, docs, llms, note in LIBRARIES:
+        lib = ", ".join(f"`{n}`" for n in names)
+        cell = f"✅ {llms}" if llms else "❌ none"
+        lines.append(f"| {lib} | {docs} | {cell} | {note} |")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_map(args: argparse.Namespace) -> int:
+    if args.markdown:
+        sys.stdout.write(libraries_markdown())
+        return 0
+    for names, docs, llms, _ in LIBRARIES:
+        print(f"{', '.join(names):45}  {llms or '(no llms.txt) ' + docs}")
+    return 0
+
+
 # ── argparse ──────────────────────────────────────────────────────
 
 
@@ -1991,6 +2054,10 @@ def main() -> int:
         help="HEAD-check every URL in the built-in llms.txt map (exit 2 on dead entries)",
     )
     s_check.set_defaults(func=cmd_check_map)
+
+    s_map = sub.add_parser("map", parents=[common], help="list the built-in library → docs map")
+    s_map.add_argument("--markdown", action="store_true", help="emit the SKILL.md reference table")
+    s_map.set_defaults(func=cmd_map)
 
     s_version = sub.add_parser(
         "version", parents=[common],

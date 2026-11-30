@@ -15,20 +15,28 @@ run = [
 
 [tasks.lint]
 description = "Ruff over the CLI and tests"
-run = "ruff check fresh-docs test_fresh_docs.py"
+run = "ruff check bin/fresh-docs test_fresh_docs.py"
+
+[tasks.gen-docs]
+description = "Regenerate skills/fresh-docs/reference/libraries.md from LIBRARIES in the CLI"
+run = "bin/fresh-docs map --markdown > skills/fresh-docs/reference/libraries.md"
 
 [tasks.check-map]
-description = "Verify every llms.txt URL in LLMS_URL_MAP (exit 2 if any are dead)"
-run = "./fresh-docs check-map"
+description = "Verify every llms.txt URL in the library map (exit 2 if any are dead)"
+run = "bin/fresh-docs check-map"
+
+[tasks.validate]
+description = "Validate the plugin + marketplace manifests (needs the claude CLI)"
+run = "claude plugin validate . --strict"
 
 [tasks.ci]
 description = "lint + test"
 depends = ["lint", "test"]
 
 [tasks.install]
-description = "Copy the CLI to ~/.local/bin and SKILL.md to ~/.claude/skills/fresh-docs"
+description = "Manual install (no plugin): CLI → ~/.local/bin, skill → ~/.claude/skills/fresh-docs"
 run = [
-  "install -m 755 fresh-docs ~/.local/bin/fresh-docs",
-  "mkdir -p ~/.claude/skills/fresh-docs",
-  "install -m 644 SKILL.md ~/.claude/skills/fresh-docs/SKILL.md",
+  "install -m 755 bin/fresh-docs ~/.local/bin/fresh-docs",
+  "rm -rf ~/.claude/skills/fresh-docs && mkdir -p ~/.claude/skills",
+  "cp -R skills/fresh-docs ~/.claude/skills/fresh-docs",
 ]

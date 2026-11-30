@@ -1,0 +1,12 @@
+{
+  "name": "fresh-docs",
+  "owner": { "name": "Vick Kumar" },
+  "description": "Version-current library docs for Claude Code",
+  "plugins": [
+    {
+      "name": "fresh-docs",
+      "source": "./",
+      "description": "Authoritative, version-current library docs and dependency-bump audits"
+    }
+  ]
+}

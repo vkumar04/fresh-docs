@@ -20,7 +20,7 @@ import unittest
 
 os.environ["FRESH_DOCS_CACHE_TTL"] = "0"  # tests never read or write the real cache
 
-_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fresh-docs")
+_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "fresh-docs")
 _loader = importlib.machinery.SourceFileLoader("fresh_docs", _PATH)
 _spec = importlib.util.spec_from_loader("fresh_docs", _loader)
 fd = importlib.util.module_from_spec(_spec)
@@ -767,6 +767,19 @@ class MultiManifestAuditTests(unittest.TestCase):
         self.assertNotIn("node", [c[0] for c in calls])
         # jq has no known release-notes source → unchecked, not silently clear
         self.assertEqual([u["library"] for u in report["unchecked"]], ["jq [mise.toml]"])
+
+
+class GeneratedDocsTests(unittest.TestCase):
+    def test_libraries_reference_matches_cli_map(self):
+        path = os.path.join(os.path.dirname(_PATH), "..", "skills", "fresh-docs", "reference", "libraries.md")
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(
+                f.read(), fd.libraries_markdown(),
+                "reference/libraries.md is stale — run `mise run gen-docs`",
+            )
+
+    def test_docs_only_and_llms_maps_are_disjoint(self):
+        self.assertFalse(set(fd.LLMS_URL_MAP) & set(fd.DOCS_ONLY))
 
 
 if __name__ == "__main__":
