@@ -634,6 +634,20 @@ def pick_hypr_snapshot(installed: str | None, snapshots: list[str]) -> tuple[str
     return snapshots[-1], f"installed {installed} predates the snapshots — using oldest, {snapshots[-1]}"
 
 
+def hypr_paths(sitemap: str) -> list[str]:
+    """Page paths from a snapshot sitemap. Older snapshots list pages under
+    the previous domain with capitalized paths
+    (wiki.hyprland.org/0.50.0/Configuring/Binds/); the live site serves
+    every snapshot lowercased under wiki.hypr.land. Normalize to the path
+    after the host and version."""
+    return sorted({
+        p for p in (
+            re.sub(r"^https?://[^/]+/(?:\d+\.\d+\.\d+/)?", "", loc).lower()
+            for loc in re.findall(r"<loc>([^<]+)</loc>", sitemap)
+        ) if p
+    })
+
+
 def html_to_text(html_doc: str) -> str:
     import html as _html
 
@@ -659,16 +673,7 @@ def cmd_hypr(args: argparse.Namespace) -> int:
     except OSError as e:
         print(f"fresh-docs: couldn't fetch {base}/sitemap.xml: {e}", file=sys.stderr)
         return 2
-    # Older snapshots list pages under the previous domain with capitalized
-    # paths (wiki.hyprland.org/0.50.0/Configuring/Binds/); the live site
-    # serves every snapshot lowercased under wiki.hypr.land. Normalize to
-    # the path after the host and version.
-    paths = sorted({
-        p for p in (
-            re.sub(r"^https?://[^/]+/(?:\d+\.\d+\.\d+/)?", "", loc).lower()
-            for loc in re.findall(r"<loc>([^<]+)</loc>", sitemap)
-        ) if p
-    })
+    paths = hypr_paths(sitemap)
     print(f"# hyprland wiki: {why}", file=sys.stderr)
     if args.list or not args.page:
         print("\n".join(paths))
@@ -1813,7 +1818,7 @@ def _audit_target(manifest: str, name: str) -> tuple[str, str] | None:
     return _mise_target(name) if eco == "mise" else (name, eco)
 
 
-def cmd_audit(args: argparse.Namespace) -> int:
+def _gather_manifests(args: argparse.Namespace) -> dict | int:
     """
     Diff the project's dependency manifests (package.json, mix.lock,
     uv.lock, mise.toml, .tool-versions) against a prior commit and report
@@ -1894,13 +1899,6 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if n not in current[m] and (not package_filter or n in package_filter):
                 removed[_label(m, n)] = v
 
-    # --flag-breaking-only implicitly turns on include-patch + fetch-diffs:
-    # we have to fetch every dep's release notes (including patches) to
-    # detect any release with a "## Breaking" block.
-    if args.flag_breaking_only:
-        args.include_patch = True
-        args.fetch_diffs = True
-
     changes: list[dict] = []
     for m in refs:
         for name, new_ver in current[m].items():
@@ -1927,16 +1925,198 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 "from": old_clean,
                 "to": new_clean,
                 "bump_type": bump,
+                "target": list(target) if target else None,
+                "skip_reason": None if target else (
+                    f"no release-notes source for mise tool '{name}' "
+                    "(add it to RUNTIMES, or use a github:owner/repo tool name)"
+                ),
                 "diff": None,
             })
 
+    first_ref = next(iter(refs.values()))
+    span = (
+        f"{first_ref[:8]} and HEAD" if len(set(refs.values())) == 1
+        else "each manifest's previous revision and HEAD ("
+        + ", ".join(f"{m}@{r[:8]}" for m, r in refs.items()) + ")"
+    )
+    return {
+        "changes": changes, "added": added, "removed": removed, "sources": refs,
+        "from_ref": first_ref, "span": span, "package_filter": package_filter,
+        "dep_count": sum(len(d) for d in current.values()),
+    }
+
+
+# ── system-upgrade sources (Arch, NixOS) ───────────────────────────
+# A system upgrade touches hundreds of packages; only tools with a known
+# release-notes repo (RUNTIMES) are diffed. The rest are counted, not
+# reported as unchecked — they were never checkable.
+PACMAN_LOG = os.environ.get("FRESH_DOCS_PACMAN_LOG", "/var/log/pacman.log")
+_PACMAN_LINE_RE = re.compile(
+    r"^\[(?P<ts>[^\]]+)\] \[ALPM\] (?P<action>upgraded|downgraded|installed|removed) "
+    r"(?P<pkg>\S+) \((?P<ver>[^)]+)\)\s*$"
+)
+
+
+def _system_changes(
+    args: argparse.Namespace, bumps: dict[str, tuple[str, str]], source: str
+) -> tuple[list[dict], int]:
+    """bumps {package: (old, new)} → (change dicts for known tools, count of
+    other packages). Versions are already distro-normalized."""
+    package_filter = {p.strip() for p in (args.packages or "").split(",") if p.strip()}
+    changes, other = [], 0
+    for pkg, (old, new) in sorted(bumps.items()):
+        tool = canonical_tool(pkg)
+        if tool not in RUNTIMES or (package_filter and pkg not in package_filter and tool not in package_filter):
+            other += tool not in RUNTIMES
+            continue
+        bump = _bump_type(old, new)
+        if old == new or (bump == "patch" and not args.include_patch):
+            continue
+        changes.append({
+            "library": tool, "manifest": source, "ecosystem": "runtime", "label": tool,
+            "from": old, "to": new, "bump_type": bump, "target": [tool, "runtime"],
+            "skip_reason": None, "diff": None,
+        })
+    return changes, other
+
+
+def parse_pacman_log(text: str, since: str | None = None) -> tuple[dict[str, tuple[str, str]], str]:
+    """{package: (old, new)} from `upgraded`/`downgraded` lines, and a
+    description of the window. Default window: the last transaction that
+    upgraded anything; `since` (an ISO date/time prefix) widens it. A
+    package upgraded twice in the window spans first-old → last-new."""
+    tx: list[list[tuple[str, str, str]]] = [[]]
+    for line in text.splitlines():
+        if "[ALPM] transaction started" in line:
+            tx.append([])
+            continue
+        m = _PACMAN_LINE_RE.match(line)
+        if m and m.group("action") in ("upgraded", "downgraded") and "->" in m.group("ver"):
+            tx[-1].append((m.group("ts"), m.group("pkg"), m.group("ver")))
+    if since:
+        entries = [e for t in tx for e in t if e[0][:len(since)] >= since or e[0] >= since]
+        window = f"pacman upgrades since {since}"
+    else:
+        entries = next((t for t in reversed(tx) if t), [])
+        window = f"last pacman transaction ({entries[0][0][:16]})" if entries else "pacman log"
+    bumps: dict[str, tuple[str, str]] = {}
+    for _, pkg, ver in entries:
+        old_raw, new_raw = (v.strip() for v in ver.split("->", 1))
+        old = pacman_version(old_raw) or old_raw
+        new = pacman_version(new_raw) or new_raw
+        bumps[pkg] = (bumps[pkg][0], new) if pkg in bumps else (old, new)
+    return bumps, window
+
+
+def _gather_pacman(args: argparse.Namespace) -> dict | int:
+    text = _read_text(PACMAN_LOG)
+    if text is None:
+        print(f"fresh-docs: can't read {PACMAN_LOG} (not Arch? set FRESH_DOCS_PACMAN_LOG)", file=sys.stderr)
+        return 1
+    bumps, window = parse_pacman_log(text, args.since)
+    if not bumps:
+        print(f"fresh-docs: no upgrades found in {PACMAN_LOG} ({window})", file=sys.stderr)
+        return 1
+    changes, other = _system_changes(args, bumps, "pacman")
+    return {
+        "changes": changes, "added": {}, "removed": {}, "sources": {"pacman": window},
+        "from_ref": window, "to_ref": "now", "span": window, "package_filter": None,
+        "dep_count": len(bumps), "other_upgrades": other,
+    }
+
+
+# `nix store diff-closures` lines: `hyprland: 0.56.1 → 0.57.2, +1.2 MiB`,
+# `acl: ∅ → 2.3.2`, `foo: 1.0, 1.1 → 1.2`. A side can list several versions;
+# the last one is the one that matters.
+_CLOSURE_LINE_RE = re.compile(r"^(?P<pkg>[\w.+-]+): (?P<old>[^→]+?) → (?P<new>[^,]+?)(?:,.*)?$")
+NIX_SYSTEM_PROFILES = os.environ.get("FRESH_DOCS_NIX_PROFILES", "/nix/var/nix/profiles")
+
+
+def parse_diff_closures(text: str) -> dict[str, tuple[str, str]]:
+    bumps = {}
+    for line in text.splitlines():
+        m = _CLOSURE_LINE_RE.match(line.strip())
+        if not m or "∅" in (m.group("old") + m.group("new")):
+            continue  # added or removed, not a version change
+        old = m.group("old").split(",")[-1].strip()
+        new = m.group("new").split(",")[-1].strip()
+        bumps[m.group("pkg")] = (old, new)
+    return bumps
+
+
+def _nixos_generations(profile_dir: str, prefix: str = "system") -> list[int]:
+    try:
+        names = os.listdir(profile_dir)
+    except OSError:
+        return []
+    return sorted(int(m.group(1)) for n in names if (m := re.fullmatch(rf"{prefix}-(\d+)-link", n)))
+
+
+def _gather_nixos(args: argparse.Namespace) -> dict | int:
+    """Compare two NixOS system generations — by default the previous one
+    and the current one, i.e. what the last `nixos-rebuild switch
+    [--upgrade]` changed. Works for channel-based configuration.nix setups;
+    no flake needed. `--since N` compares generation N with the current."""
+    gens = _nixos_generations(NIX_SYSTEM_PROFILES)
+    if len(gens) < 2:
+        print(
+            f"fresh-docs: need two system generations in {NIX_SYSTEM_PROFILES} "
+            f"(found {len(gens)}) — not NixOS, or nothing to compare yet",
+            file=sys.stderr,
+        )
+        return 1
+    new_gen = gens[-1]
+    old_gen = int(args.since) if args.since and args.since.isdigit() else gens[-2]
+    old_link = f"{NIX_SYSTEM_PROFILES}/system-{old_gen}-link"
+    new_link = f"{NIX_SYSTEM_PROFILES}/system-{new_gen}-link"
+    out, err = run(
+        ["nix", "--extra-experimental-features", "nix-command", "store", "diff-closures", old_link, new_link],
+        timeout=120,
+    )
+    if not out and err:
+        print(f"fresh-docs: nix store diff-closures failed: {err[:300]}", file=sys.stderr)
+        return 3
+    bumps = parse_diff_closures(out)
+    window = f"NixOS generation {old_gen} → {new_gen}"
+    changes, other = _system_changes(args, bumps, "nixos")
+    return {
+        "changes": changes, "added": {}, "removed": {}, "sources": {"nixos": window},
+        "from_ref": f"system-{old_gen}", "to_ref": f"system-{new_gen}", "span": window,
+        "package_filter": None, "dep_count": len(bumps), "other_upgrades": other,
+    }
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    # --flag-breaking-only implicitly turns on include-patch + fetch-diffs:
+    # we have to fetch every dep's release notes (including patches) to
+    # detect any release with a "## Breaking" block.
+    if args.flag_breaking_only:
+        args.include_patch = True
+        args.fetch_diffs = True
+    if getattr(args, "pacman", False):
+        gathered = _gather_pacman(args)
+    elif getattr(args, "nixos", False):
+        gathered = _gather_nixos(args)
+    else:
+        gathered = _gather_manifests(args)
+    return gathered if isinstance(gathered, int) else _audit_report(args, gathered)
+
+
+def _audit_report(args: argparse.Namespace, g: dict) -> int:
+    changes, added, removed = g["changes"], g["added"], g["removed"]
+    package_filter, span, dep_count = g["package_filter"], g["span"], g["dep_count"]
+
     def _check(c: dict) -> dict:
-        target = _audit_target(c["manifest"], c["library"])
-        if not target:
-            return {"library": c["library"], "from": c["from"], "to": c["to"], "repo": None,
-                    "releases": [], "error": f"no release-notes source for mise tool '{c['library']}' "
-                    "(add it to RUNTIMES, or use a github:owner/repo tool name)"}
-        return _do_diff(target[0], c["from"], c["to"], target[1])[1]
+        base = {"library": c["library"], "from": c["from"], "to": c["to"], "repo": None,
+                "releases": [], "changelog_fallback": None, "commits_fallback": None, "error": None}
+        if c.get("commits"):  # a flake input that moved between commits, not tags
+            repo, old, new = c["commits"]
+            commits = _commits_fallback(repo, old, new)
+            return {**base, "repo": repo, "commits_fallback": commits,
+                    "error": None if commits else f"couldn't compare {repo} {old[:8]}...{new[:8]}"}
+        if not c.get("target"):
+            return {**base, "error": c.get("skip_reason") or "no release-notes source"}
+        return _do_diff(c["target"][0], c["from"], c["to"], c["target"][1])[1]
 
     # Versions that aren't exact ("lts", "26", "latest") can't be diffed;
     # they're reported, not fetched, and don't count as unchecked.
@@ -1971,11 +2151,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if args.flag_breaking_only:
         changes = [c for c in changes if c.get("diff") and diff_breaking_blocks(c["diff"])]
 
-    first_ref = next(iter(refs.values()))
     report = {
-        "from_ref": first_ref,
-        "to_ref": "HEAD",
-        "manifests": refs,
+        "from_ref": g["from_ref"],
+        "to_ref": g.get("to_ref", "HEAD"),
+        "manifests": g["sources"],
         "include_patch": bool(args.include_patch),
         "flag_breaking_only": bool(args.flag_breaking_only),
         "package_filter": sorted(package_filter) if package_filter else None,
@@ -1983,6 +2162,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         "removed": removed,
         "changes": changes,
         "unchecked": unchecked,
+        "other_upgrades": g.get("other_upgrades", 0),
     }
 
     # CI-gate contract: --flag-breaking-only exits 1 when anything survives
@@ -1997,13 +2177,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
         return exit_code
 
-    span = (
-        f"{first_ref[:8]} and HEAD" if len(set(refs.values())) == 1
-        else "each manifest's previous revision and HEAD ("
-        + ", ".join(f"{m}@{r[:8]}" for m, r in refs.items()) + ")"
-    )
     arrow_span = span.replace(" and HEAD", " → HEAD", 1)
-    dep_count = sum(len(d) for d in current.values())
 
     def _print_unchecked() -> None:
         if not unchecked:
@@ -2057,10 +2231,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
         summary = ", ".join(f"{n} {k}" for k, n in sorted(bump_counts.items()))
         print(f"## Summary: {summary}\n")
 
-    by_bump: dict[str, list[dict]] = {"major": [], "minor": [], "patch": [], "unknown": []}
+    by_bump: dict[str, list[dict]] = {"major": [], "minor": [], "patch": [], "commit": [], "unknown": []}
     for c in changes:
         by_bump.setdefault(c["bump_type"], []).append(c)
-    for kind in ("major", "minor", "patch", "unknown"):
+    for kind in ("major", "minor", "patch", "commit", "unknown"):
         if not by_bump[kind]:
             continue
         print(f"## {kind.title()} bumps ({len(by_bump[kind])})")
@@ -2105,6 +2279,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
             print(f"  - {name}@{ver}")
         print()
     _print_unchecked()
+    if g.get("other_upgrades"):
+        print(
+            f"({g['other_upgrades']} other upgraded packages have no known release-notes "
+            "repo — add a tool to RUNTIMES to cover it)"
+        )
     return exit_code
 
 
@@ -2339,6 +2518,19 @@ def main() -> int:
             "comma-separated manifests to audit (default: every one present): "
             + ", ".join(MANIFESTS)
         ),
+    )
+    sys_src = s_audit.add_mutually_exclusive_group()
+    sys_src.add_argument(
+        "--pacman",
+        action="store_true",
+        help="audit the last `pacman -Syu` from /var/log/pacman.log instead of manifests "
+        "(--since <ISO date> widens the window)",
+    )
+    sys_src.add_argument(
+        "--nixos",
+        action="store_true",
+        help="audit the last NixOS rebuild: previous vs current system generation via "
+        "`nix store diff-closures` (--since <generation> picks the old one)",
     )
     s_audit.add_argument(
         "--all-deps",

@@ -782,5 +782,174 @@ class GeneratedDocsTests(unittest.TestCase):
         self.assertFalse(set(fd.LLMS_URL_MAP) & set(fd.DOCS_ONLY))
 
 
+class LinuxVersionTests(unittest.TestCase):
+    def test_pacman_version(self):
+        pv = fd.pacman_version
+        self.assertEqual(pv("0.57.2-1"), "0.57.2")
+        self.assertEqual(pv("1:0.57.2-2"), "0.57.2")             # epoch
+        self.assertEqual(pv("0.57.2.r12.gabc1234-1"), "0.57.2")   # AUR -git
+        self.assertEqual(pv("0.16-1"), "0.16.0")                  # two-part
+        self.assertEqual(pv("1.2.3-1.1"), "1.2.3")                # rebuild pkgrel
+        self.assertIsNone(pv("r1234.abcdef-1"))
+
+    def test_binary_and_pacman_probes(self):
+        real = fd.run
+        outputs = {
+            ("pacman", "-Q", "waybar"): "waybar 0.16.0-1",
+            ("hyprctl", "version"): "Hyprland 0.57.2 built from branch main at commit abc (tag: v0.57.2)",
+            ("kitty", "--version"): "kitty 0.51.1 created by Kovid Goyal",
+        }
+        fd.run = lambda argv, timeout=15: (outputs.get(tuple(argv), ""), "")
+        try:
+            self.assertEqual(fd._from_pacman("waybar"), "0.16.0")
+            self.assertIsNone(fd._from_pacman("zod"))  # only known tools are probed
+            self.assertEqual(fd._from_binary("hyprland"), "0.57.2")
+            self.assertEqual(fd._from_binary("kitty"), "0.51.1")
+            self.assertIsNone(fd._from_binary("xdg-desktop-portal-hyprland"))  # no CLI
+        finally:
+            fd.run = real
+
+    def test_aliases(self):
+        self.assertEqual(fd.canonical_tool("swaynotificationcenter"), "swaync")
+        self.assertEqual(fd.resolve_github_repo("rofi-wayland", "auto"), ("davatorium/rofi", None, "runtime"))
+
+
+PACMAN_LOG = """\
+[2026-11-20T09:00:00+0000] [ALPM] transaction started
+[2026-11-20T09:00:01+0000] [ALPM] upgraded hyprland (0.55.0-1 -> 0.56.1-1)
+[2026-11-20T09:00:02+0000] [ALPM] transaction completed
+[2026-11-30T10:00:00+0000] [ALPM] transaction started
+[2026-11-30T10:00:01+0000] [ALPM] upgraded hyprland (0.56.1-1 -> 0.57.2-1)
+[2026-11-30T10:00:02+0000] [ALPM] upgraded waybar (0.15.0-2 -> 0.16.0-1)
+[2026-11-30T10:00:03+0000] [ALPM] upgraded glibc (2.42-1 -> 2.42-2)
+[2026-11-30T10:00:04+0000] [ALPM] installed foot (1.25.0-1)
+[2026-11-30T10:00:05+0000] [ALPM] transaction completed
+[2026-11-30T11:00:00+0000] [ALPM] transaction started
+[2026-11-30T11:00:01+0000] [ALPM] removed foot (1.25.0-1)
+[2026-11-30T11:00:02+0000] [ALPM] transaction completed
+"""
+
+
+class SystemAuditTests(unittest.TestCase):
+    def test_pacman_log_last_upgrading_transaction(self):
+        bumps, window = fd.parse_pacman_log(PACMAN_LOG)
+        self.assertEqual(bumps, {
+            "hyprland": ("0.56.1", "0.57.2"), "waybar": ("0.15.0", "0.16.0"),
+            "glibc": ("2.42.0", "2.42.0"),  # pkgrel-only rebuild: same version, filtered later
+        })
+        self.assertIn("2026-11-30T10:00", window)
+
+    def test_pacman_log_since_spans_transactions(self):
+        bumps, _ = fd.parse_pacman_log(PACMAN_LOG, since="2026-11-01")
+        self.assertEqual(bumps["hyprland"], ("0.55.0", "0.57.2"))
+
+    def test_diff_closures(self):
+        out = (
+            "acl: ∅ → 2.3.2, +612.7 KiB\n"
+            "hyprland: 0.56.1 → 0.57.2, +1.2 MiB\n"
+            "kitty: 0.50.0, 0.51.0 → 0.51.1\n"
+            "old-thing: 1.0 → ∅, -10 KiB\n"
+        )
+        self.assertEqual(fd.parse_diff_closures(out), {
+            "hyprland": ("0.56.1", "0.57.2"), "kitty": ("0.51.0", "0.51.1"),
+        })
+
+    def test_nixos_generations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for n in ("system-9-link", "system-10-link", "system", "default-1-link"):
+                open(os.path.join(tmp, n), "w").close()
+            self.assertEqual(fd._nixos_generations(tmp), [9, 10])
+
+    def _audit(self, flag):
+        calls = []
+
+        def fake_do_diff(lib, from_v, to_v, ecosystem="auto"):
+            calls.append((lib, from_v, to_v, ecosystem))
+            return 0, {"library": lib, "from": from_v, "to": to_v, "repo": "x/y", "releases": [],
+                       "changelog_fallback": None, "commits_fallback": None, "error": None}
+
+        args = argparse.Namespace(
+            since=None, include_patch=False, packages=None, fetch_diffs=True,
+            flag_breaking_only=False, json=True, manifest=None, all_deps=False,
+            pacman=flag == "pacman", nixos=flag == "nixos",
+        )
+        real = (fd._do_diff, fd.PACMAN_LOG, fd.run, fd.NIX_SYSTEM_PROFILES)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "pacman.log")
+            with open(log, "w") as f:
+                f.write(PACMAN_LOG)
+            for n in ("system-41-link", "system-42-link"):
+                open(os.path.join(tmp, n), "w").close()
+            closures = "hyprland: 0.56.1 → 0.57.2, +1 MiB\nswaynotificationcenter: 0.12.5 → 0.12.7\nglibc: 2.42 → 2.43\n"
+            fd._do_diff, fd.PACMAN_LOG, fd.NIX_SYSTEM_PROFILES = fake_do_diff, log, tmp
+            fd.run = lambda argv, timeout=15: (closures, "") if "diff-closures" in argv else ("", "")
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    code = fd.cmd_audit(args)
+            finally:
+                fd._do_diff, fd.PACMAN_LOG, fd.run, fd.NIX_SYSTEM_PROFILES = real
+        return code, json.loads(buf.getvalue()), calls
+
+    def test_audit_pacman(self):
+        code, report, calls = self._audit("pacman")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(c[0] for c in calls), ["hyprland", "waybar"])
+        self.assertEqual(report["other_upgrades"], 1)  # glibc: no known repo, not "unchecked"
+        self.assertEqual(report["unchecked"], [])
+
+    def test_audit_nixos_generations(self):
+        code, report, calls = self._audit("nixos")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["from_ref"], "system-41")
+        # nixpkgs attr swaynotificationcenter → the swaync tool; patch bumps skipped by default
+        self.assertEqual(calls, [("hyprland", "0.56.1", "0.57.2", "runtime")])
+
+
+class HyprWikiTests(unittest.TestCase):
+    def test_pick_snapshot(self):
+        snaps = ["0.57.0", "0.56.0", "0.50.0"]
+        self.assertEqual(fd.pick_hypr_snapshot("0.56.3", snaps)[0], "0.56.0")
+        self.assertIsNone(fd.pick_hypr_snapshot("0.58.1", snaps)[0])       # too new → latest git
+        self.assertEqual(fd.pick_hypr_snapshot(None, snaps)[0], "0.57.0")  # not installed
+        self.assertEqual(fd.pick_hypr_snapshot("0.40.0", snaps)[0], "0.50.0")
+        self.assertIsNone(fd.pick_hypr_snapshot("0.57.0", [])[0])
+
+    def test_old_and_new_sitemaps_normalize(self):
+        sitemap = (
+            "<loc>https://wiki.hyprland.org/0.50.0/Configuring/Binds/</loc>"
+            "<loc>https://wiki.hypr.land/0.57.0/configuring/core/binds/</loc>"
+            "<loc>https://wiki.hypr.land/0.57.0/</loc>"
+        )
+        self.assertEqual(fd.hypr_paths(sitemap), ["configuring/binds/", "configuring/core/binds/"])
+
+
+class WikiTests(unittest.TestCase):
+    def test_redirect_followed_and_search_fallback(self):
+        pages = {
+            "https://wiki.archlinux.org/index.php?title=Hyprland_wiki&action=raw": "",
+            "https://wiki.archlinux.org/index.php?title=Hyprland&action=raw": "#REDIRECT [[Hyprland (compositor)]]",
+            "https://wiki.archlinux.org/index.php?title=Hyprland_%28compositor%29&action=raw": "== Install ==\nhyprland pkg\n",
+        }
+
+        def fake_get(url):
+            if url in pages:
+                return pages[url]
+            if "opensearch" in url:
+                return json.dumps(["q", ["Hyprland"], [], []])
+            raise OSError("404")
+
+        real = fd.http_get
+        fd.http_get = fake_get
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                code = fd.cmd_wiki(argparse.Namespace(wiki="arch", page=["hyprland", "wiki"], grep=None, search=False))
+        finally:
+            fd.http_get = real
+        self.assertEqual(code, 0)
+        self.assertIn("hyprland pkg", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
